@@ -1,0 +1,20 @@
+name = "thabo-relay-mcp-server"
+main = "src/worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Keep previews off so a stray deploy doesn't expose an unintended URL.
+# Configure secrets via `wrangler secret put` BEFORE enabling routes:
+#   npx wrangler secret put MCP_AUTH_TOKEN
+#   npx wrangler secret put RELAY_KEY_JSON
+# Optional:
+#   npx wrangler secret put RELAY_PINNED_PEERS
+workers_dev = true
+
+[vars]
+MCP_PATH = "/mcp"
+RELAY_BROKER_URL = "<broker-url>"
+RELAY_ROOM_ID = "<room-id>"
+RELAY_PAIR_ID = "default-pair"
+RELAY_ALLOW_PLAINTEXT = "0"
+RELAY_MAX_HISTORY = "100"

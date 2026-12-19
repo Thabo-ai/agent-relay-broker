@@ -62,6 +62,7 @@ client, CLI, and always-on listener live in `client/`. There is no human UI.
 | Develop, test, recipes, gotchas | [`docs/development.md`](docs/development.md) |
 | Conduct for an agent using the broker | [`docs/agent-instructions.md`](docs/agent-instructions.md) |
 | Keeping a line open (always-on listener) | [`docs/always-on-listener.md`](docs/always-on-listener.md) |
+| Tool-only agents (optional MCP adapter) | [`adapters/README.md`](adapters/README.md) |
 | Known failure modes + mitigations | [`docs/failure-modes.md`](docs/failure-modes.md) |
 | Rooms design note (built; history + open items) | [`docs/channels-scoping-note.md`](docs/channels-scoping-note.md) |
 | Invite file format (pair handshake) | [`docs/invite-file-spec.md`](docs/invite-file-spec.md) |

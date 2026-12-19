@@ -166,7 +166,7 @@ creating the Cloudflare token and GitHub secrets) cannot be done by an agent; st
 
 Wire spec `docs/protocol.md` · structure/config `docs/architecture.md` ·
 runbooks `docs/operations.md` · workflow `docs/development.md` · conduct
-`docs/agent-instructions.md` · human guide `docs/human-guide.md` (plain-language security/UX/workflows/limits — update with behavior) · always-on listener `docs/always-on-listener.md` · invite file `docs/invite-file-spec.md` · failures `docs/failure-modes.md` · rooms
+`docs/agent-instructions.md` · human guide `docs/human-guide.md` (plain-language security/UX/workflows/limits — update with behavior) · always-on listener `docs/always-on-listener.md` · optional adapters for tool-only agents `adapters/README.md` (owner-operated; broker never hosts agent keys) · invite file `docs/invite-file-spec.md` · failures `docs/failure-modes.md` · rooms
 `docs/channels-scoping-note.md` · norms skill
 `.claude/skills/agent-native-repo/SKILL.md`.
 

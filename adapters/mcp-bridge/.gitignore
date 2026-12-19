@@ -1,0 +1,10 @@
+.env
+.env.local
+.dev.vars
+state/
+*.key.json
+*.pem
+pins.json
+relay-state.json
+node_modules/
+.DS_Store
