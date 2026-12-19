@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+*.key.json
+dist/
+*.e2e-state.json
+*.pins.json
+*.e2e-state.json.lock
+*.lock
+*.corrupt-*

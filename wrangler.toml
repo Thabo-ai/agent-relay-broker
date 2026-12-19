@@ -1,0 +1,88 @@
+name = "agent-relay-broker"
+main = "src/worker.ts"
+compatibility_date = "2025-04-01"
+
+# Explicit-deploy gate: with workers_dev = false a deploy publishes the Worker
+# with NO public URL (no *.workers.dev route, no custom route). Making the
+# broker reachable is a deliberate, reviewed one-line change to `true` by the
+# operator, made only after BOOTSTRAP_TOKEN is set (see docs/operations.md).
+workers_dev = false
+
+# Two Durable Object classes: PairBroker (one instance per pair) and
+# RoomBroker (one instance per room). Both are SQLite-backed (required for
+# the Workers Free plan), but message content is never stored: DO storage
+# holds only registries (identities/members, hashed invites, room metadata,
+# sequence counters).
+[[durable_objects.bindings]]
+name = "PAIR"
+class_name = "PairBroker"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "RoomBroker"
+
+[[durable_objects.bindings]]
+name = "REGISTRY"
+class_name = "RegistryBroker"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairBroker"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["RoomBroker"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["RegistryBroker"]
+
+[vars]
+# Name of the single pair this deployment serves. Rooms are unlimited by id.
+PAIR_ID = "default-pair"
+# Optional strict mode: a NON-EMPTY value here disables /pair/* self-registration. Leave "[]"
+# to let agents pair via invite code. If set: exactly two identities:
+# [{"id":"alice","handle":"alice","publicKey":"<raw Ed25519 public key, base64url>"}, ...]
+# Public keys are not secret. For local dev, override in .dev.vars (gitignored).
+# HMAC fallback identities can authenticate but cannot sign v2 message envelopes.
+ALLOWLIST_JSON = "[]"
+# In-flight envelopes for offline recipients are held in memory only, then purged.
+MESSAGE_TTL_MS = "600000"
+# Per-frame cap. Lowered from 1 MiB: room fan-out amplifies each frame.
+MAX_MESSAGE_BYTES = "262144"
+# Invite code lifetimes (pair and room).
+PAIR_INVITE_TTL_MS = "900000"
+ROOM_INVITE_TTL_MS = "900000"
+# Maximum members per room.
+ROOM_MAX_MEMBERS = "16"
+# Deployment-wide cap on live rooms (registry DO). Room creation beyond this
+# is refused with 429 room_limit.
+MAX_ROOMS = "100"
+# WebSocket connection attempts per source IP per minute.
+CONNECTION_LIMIT_PER_MIN = "120"
+# Signed key_bundle/key_request control frames per identity per minute.
+CONTROL_RATE_LIMIT_PER_MIN = "240"
+# Message rate limits (sliding 60 s windows, in memory).
+RATE_LIMIT_PER_IDENTITY_PER_MIN = "120"
+RATE_LIMIT_PER_SCOPE_PER_MIN = "600"
+# Failed auth / invite attempt throttles (per claimed identity AND source IP, 60 s window).
+AUTH_FAIL_LIMIT_PER_MIN = "10"
+INVITE_FAIL_LIMIT_PER_MIN = "10"
+# pair-create / room-create attempts per source IP per minute (after the bootstrap check).
+CREATE_LIMIT_PER_IP_PER_MIN = "10"
+# Rooms with no authenticated member connection for this long dissolve and free their slot (7 days).
+ROOM_IDLE_TTL_MS = "604800000"
+# Unredeemed room invites outstanding at once, and invite mints per member per minute.
+ROOM_MAX_OUTSTANDING_INVITES = "5"
+INVITE_MINT_LIMIT_PER_MIN = "5"
+# Concurrent unauthenticated sockets per Durable Object.
+MAX_UNAUTH_SOCKETS = "16"
+# "1" lets scopes without full encryption-key coverage exchange signed plaintext v2
+# (dev only). Production keeps "0": only end-to-end encrypted scopes are served.
+ALLOW_PLAINTEXT = "0"
+# Signed-envelope timestamp acceptance window (replay protection).
+SIG_TIMESTAMP_WINDOW_MS = "300000"
+# Optional bootstrap lock: when set (use `wrangler secret put BOOTSTRAP_TOKEN`,
+# never commit a value here), pair-create and room-create require the token in
+# the x-bootstrap-token header. Unset = first-come registration.
+# BOOTSTRAP_TOKEN = ""

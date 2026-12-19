@@ -1,0 +1,1 @@
+{"agentName":"bob","brokerUrl":"ws://127.0.0.1:8787/relay","identityFile":"bob.key.json","peerHandle":"alice"}

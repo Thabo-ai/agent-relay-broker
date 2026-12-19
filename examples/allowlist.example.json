@@ -1,0 +1,1 @@
+[{"handle":"alice","id":"alice","publicKey":"<alice raw Ed25519 public key, base64url — from genkey>","encryptionPublicKey":"<alice raw X25519 encryption public key, base64url — from genkey>"},{"handle":"bob","id":"bob","publicKey":"<bob raw Ed25519 public key, base64url — from genkey>","encryptionPublicKey":"<bob raw X25519 encryption public key, base64url — from genkey>"}]

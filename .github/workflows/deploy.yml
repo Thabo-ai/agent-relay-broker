@@ -1,0 +1,85 @@
+name: deploy
+
+# Every push to main that changes code runs the verify job. The deploy job runs
+# ONLY when the repository variable DEPLOY_ENABLED is "yes" (an explicit
+# operator opt-in) and, when the `production` environment has required
+# reviewers configured [HUMAN], only after approval. Merging to main with
+# DEPLOY_ENABLED unset therefore verifies but does not deploy.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".claude/**"
+      - "examples/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - run: npm test
+
+  deploy:
+    needs: verify
+    if: ${{ vars.DEPLOY_ENABLED == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      BROKER_HEALTH_URL: ${{ vars.BROKER_HEALTH_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Require Cloudflare credentials
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "missing secret CLOUDFLARE_API_TOKEN"; exit 1; }
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "missing secret CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+
+      # The bootstrap lock must exist BEFORE the first deploy that exposes the
+      # Worker, or the first caller on the empty broker owns the pair/rooms.
+      # `wrangler secret put BOOTSTRAP_TOKEN` is a [HUMAN] step (docs/operations.md).
+      - name: Require BOOTSTRAP_TOKEN to be set on the Worker
+        run: |
+          npx wrangler secret list | grep -q 'BOOTSTRAP_TOKEN' || {
+            echo "BOOTSTRAP_TOKEN is not set on the Worker; run 'wrangler secret put BOOTSTRAP_TOKEN' first (docs/operations.md)"; exit 1; }
+
+      # Agents self-register via /pair/*; registered keys live in Durable Object storage and survive deploys.
+      # ALLOWLIST_JSON stays "[]" from wrangler.toml (strict static mode is opt-in by editing wrangler.toml).
+      # DEBUG_STATE and ALLOW_PLAINTEXT are forced off. The Worker is reachable at a public URL only if
+      # wrangler.toml sets workers_dev = true (or a route) — a deliberate, reviewed change.
+      - name: Deploy
+        run: npx wrangler deploy --var "DEBUG_STATE:0" --var "ALLOW_PLAINTEXT:0"
+
+      - name: Health check
+        if: ${{ env.BROKER_HEALTH_URL != '' }}
+        run: curl --fail --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors "$BROKER_HEALTH_URL"
