@@ -836,7 +836,13 @@ export class RelayClient extends EventEmitter {
       const key = `unverified:${rec.id}:${rec.fingerprint}`;
       if (!this.warned.has(key)) {
         this.warned.add(key);
-        this.emit("unverified_member", { id: rec.id, handle: rec.handle, fingerprint: rec.fingerprint, safetyCode: safetyCode(rec.fingerprint), room: this.roomId });
+        this.emit("unverified_member", {
+          id: rec.id, handle: rec.handle, fingerprint: rec.fingerprint,
+          safetyCode: safetyCode(rec.fingerprint), room: this.roomId,
+          // F3: same fingerprint already verified in another scope -> the
+          // owner can carry trust with one confirmation instead of a ceremony.
+          carryFrom: this.pins.verifiedElsewhere(rec.fingerprint, this.scopeKey),
+        });
       }
     }
     return rec;
@@ -851,6 +857,20 @@ export class RelayClient extends EventEmitter {
     const res = this.pins.trust(this.scopeKey, id, fingerprint);
     if (res.ok) this.refreshTrust(true);
     return res;
+  }
+
+  /**
+   * F3: carry trust into this scope for a member whose exact fingerprint is
+   * already verified in another scope. Call only on explicit owner
+   * confirmation; refuses when no verified match exists elsewhere.
+   */
+  carryTrust(id) {
+    const member = this.members.get(id);
+    if (!member) return { ok: false, reason: `unknown member ${id} in this scope` };
+    const from = this.pins.verifiedElsewhere(member.fingerprint, this.scopeKey);
+    if (!from.length) return { ok: false, reason: "fingerprint is not verified in any other scope; full ceremony required" };
+    const res = this.trustMember(id, member.fingerprint);
+    return { ...res, carriedFrom: from };
   }
 
   /** Re-read the pin store (the CLI `trust` command edits it) and re-evaluate members / key distribution. */

@@ -71,6 +71,33 @@ const readJsonl = (file) => {
   record("F2 pin reload applies to every scope sharing one PinStore", ra === true && rb === true, `a=${ra} b=${rb}`);
 }
 
+// F3 regression: verified fingerprint in one scope is offered for carry into
+// another, carry requires the match, and never happens automatically.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-carry-"));
+  const store = new PinStore(path.join(dir, "pins.json"));
+  const peer = generateIdentity("peer", "peer");
+  // Simulate pair-scope verification of peer.
+  const pairEntry = store.entry("host|pair:p1", "peer");
+  pairEntry.publicKey = peer.publicKey;
+  pairEntry.encryptionPublicKey = peer.encryptionPublicKey;
+  pairEntry.verified = true;
+  store.save();
+  const elsewhere = store.verifiedElsewhere(peer.fingerprint, "host|room:r1");
+  record("F3 verifiedElsewhere finds pair-verified fingerprint for room carry",
+    elsewhere.length === 1 && elsewhere[0].scope === "host|pair:p1", JSON.stringify(elsewhere));
+  const roomClient = new RelayClient({ url: BASE, identity: generateIdentity("alice2", "alice2"), pinStore: store });
+  roomClient.scopeKey = "host|room:r1";
+  roomClient.members.set("peer", { id: "peer", handle: "peer", fingerprint: peer.fingerprint, verified: false });
+  const carried = roomClient.carryTrust("peer");
+  record("F3 carryTrust pins on owner confirmation with provenance",
+    carried.ok === true && carried.carriedFrom?.[0]?.scope === "host|pair:p1", JSON.stringify(carried));
+  const stranger = generateIdentity("stranger", "stranger");
+  roomClient.members.set("stranger", { id: "stranger", handle: "stranger", fingerprint: stranger.fingerprint, verified: false });
+  const refused = roomClient.carryTrust("stranger");
+  record("F3 carryTrust refuses fingerprint verified nowhere", refused.ok === false);
+}
+
 const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-listener-broker-"));
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-listener-"));
 let broker = null;

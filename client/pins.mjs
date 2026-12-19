@@ -120,6 +120,25 @@ export class PinStore {
     return { ok: true, action: "pre_trusted" };
   }
 
+  /**
+   * F3 cross-scope carry: scopes (other than excludeScopeKey) where this exact
+   * fingerprint is already human-verified. Identity match only; carrying the
+   * trust into a new scope still needs an explicit owner confirmation.
+   */
+  verifiedElsewhere(fingerprint, excludeScopeKey = null) {
+    const fp = String(fingerprint).trim().toLowerCase();
+    const out = [];
+    for (const [sk, scope] of Object.entries(this.data.scopes)) {
+      if (sk === excludeScopeKey) continue;
+      for (const [id, e] of Object.entries(scope.members)) {
+        if (e.verified && e.publicKey && fingerprintIdentity(e.publicKey, e.encryptionPublicKey) === fp) {
+          out.push({ scope: sk, id });
+        }
+      }
+    }
+    return out;
+  }
+
   /** Flat list for the `pins` CLI command. */
   list(scopeKey = null) {
     const out = [];

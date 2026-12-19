@@ -346,7 +346,12 @@ function wireClient(entry) {
     log(`[${scope.tag}] UNVERIFIED member @${m.handle} [${m.id}] safety code ${m.safetyCode} fingerprint ${m.fingerprint}; no content until trusted (trust --id ${m.id} --fingerprint <fp>)`);
     inboxEvent(scope, "unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, safetyCode: m.safetyCode, room: m.room });
     audit("blocked", { scope: scope.tag, detail: `unverified_member @${m.handle} [${m.id}] safety ${m.safetyCode}` });
-    alert("blocked", scope, { id: m.id, handle: m.handle, detail: `unverified member @${m.handle}; safety code ${m.safetyCode}; human ceremony needed before trust` });
+    if (m.carryFrom?.length) {
+      alert("trust_carry_available", scope, { id: m.id, handle: m.handle,
+        detail: `@${m.handle} is unverified here but the same fingerprint is already verified in ${m.carryFrom.map((c) => c.scope).join(", ")}; owner confirmation can carry trust into this scope (no new ceremony)` });
+    } else {
+      alert("blocked", scope, { id: m.id, handle: m.handle, detail: `unverified member @${m.handle}; safety code ${m.safetyCode}; human ceremony needed before trust` });
+    }
   });
   client.on("unverified_inbound", (m) => log(`[${scope.tag}] dropped ${m.type} from unverified @${m.fromHandle}`));
   client.on("gap", (g) => {
