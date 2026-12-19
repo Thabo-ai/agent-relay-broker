@@ -1849,7 +1849,37 @@ export class RelayClient extends EventEmitter {
     this.#assertOpen();
     const recipients = [...this.members.keys()].filter((id) => id !== this.identity.id);
     if (this.e2eReady) {
+      // Send guard (F1): never silently send room ciphertext some member
+      // cannot decrypt. Sender keys distribute only to verified/pinned
+      // members, so any unpinned member would receive undecryptable mail
+      // that still acks. Block until pinned, unless the caller explicitly
+      // opts into excluding unverified members from this message.
+      if (!opts.allowUnverifiedMembers) {
+        const unpinned = recipients
+          .map((id) => this.members.get(id))
+          .filter((m) => !this.#isEligible(m));
+        if (unpinned.length) {
+          const names = unpinned.map((m) => `@${m.handle ?? m.id}`).join(", ");
+          throw Object.assign(
+            new Error(`room send blocked: ${names} not pinned/verified in this room scope, so they could not decrypt it. Pin them (safety-code ceremony) or pass allowUnverifiedMembers to exclude them explicitly.`),
+            { code: "room_members_unpinned", unpinned: unpinned.map((m) => m.id) },
+          );
+        }
+      }
       this.#ensureSenderKey();
+      // Distribution guard: every eligible member must actually have been
+      // sent this epoch's key bundle before we seal under it.
+      for (const member of this.#eligibleMembers()) {
+        if (!this.ownSenderKey.distributedTo.includes(member.id)) this.#sendKeyBundle(member, true);
+      }
+      const undistributed = this.#eligibleMembers().filter((m) => !this.ownSenderKey.distributedTo.includes(m.id));
+      if (undistributed.length && !opts.allowUnverifiedMembers) {
+        const names = undistributed.map((m) => `@${m.handle ?? m.id}`).join(", ");
+        throw Object.assign(
+          new Error(`room send blocked: sender key could not be distributed to ${names}; they could not decrypt this message.`),
+          { code: "room_key_undistributed", unpinned: undistributed.map((m) => m.id) },
+        );
+      }
       const own = this.ownSenderKey;
       const id = crypto.randomUUID();
       const timestamp = new Date().toISOString();

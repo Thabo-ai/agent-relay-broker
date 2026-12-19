@@ -280,7 +280,12 @@ try {
   let daveReadEarly = false;
   daveR.on("message", (m) => { if (m.text === secretForTrusted) daveReadEarly = true; });
   const bobGotTrusted = waitFor(bobR, "message", (m) => m.text === secretForTrusted);
-  aliceR.sendToRoom(secretForTrusted);
+  // F1 send guard: default send blocks while dave is unpinned...
+  let guardCode = null;
+  try { aliceR.sendToRoom("must-not-send-while-unpinned"); } catch (e) { guardCode = e.code; }
+  record("F1 send guard blocks room send while a member is unpinned", guardCode === "room_members_unpinned", `code=${guardCode}`);
+  // ...explicit opt-in still allows excluding unverified members.
+  aliceR.sendToRoom(secretForTrusted, { allowUnverifiedMembers: true });
   await bobGotTrusted;
   await sleep(500);
   record("new room member is surfaced as unverified and receives no sender key until trusted",

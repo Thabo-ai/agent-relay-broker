@@ -517,6 +517,7 @@ function routeLine(line) {
   return { entry: null, text: line };
 }
 
+let lastGuardAlert = null;
 function drainOutbox() {
   if (!entries.some((e) => e.authenticated)) return;
   let fd;
@@ -566,6 +567,12 @@ function drainOutbox() {
           }
         } catch (err) {
           log(`[${route.entry.scope.tag}] send failed (${err.message}); will retry`);
+          // F1 send guard: surface once per blocked line, keep it queued.
+          if (["room_members_unpinned", "room_key_undistributed"].includes(err.code) && lastGuardAlert !== line) {
+            lastGuardAlert = line;
+            alert("send_blocked", route.entry.scope, { detail: err.message });
+            audit("send_blocked", { scope: route.entry.scope.tag, detail: err.message });
+          }
           break;
         }
       }
