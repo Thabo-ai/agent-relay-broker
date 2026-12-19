@@ -136,8 +136,8 @@ try {
   record("pair with a legacy member is not E2E-ready", joined.e2eReady === false);
 
   // Legacy phase only: plaintext needs the explicit dev opt-in on both clients.
-  const aliceC = mkPair(alice, { allowPlaintext: true });
-  let bobC = mkPair(bob, { allowPlaintext: true });
+  const aliceC = mkPair(alice, { allowPlaintext: true, trusted: { bob: bob.fingerprint } });
+  let bobC = mkPair(bob, { allowPlaintext: true, trusted: { alice: alice.fingerprint } });
   await Promise.all([aliceC.connect(), bobC.connect()]);
   const plainGot = waitFor(bobC, "message", (m) => m.text === "plaintext era");
   aliceC.sendToHandle("bob", "plaintext era");
@@ -207,7 +207,7 @@ try {
     dbgPair.e2eReady === true && dbgPair.pendingCount === 1 &&
     dbgPair.pending[0].payload.enc === "hpke-v1" &&
     !JSON.stringify(dbgPair).includes(heldSecret));
-  bobC = mkPair(bob, { allowPlaintext: true });
+  bobC = mkPair(bob, { allowPlaintext: true, trusted: { alice: alice.fingerprint } });
   const heldGot = waitFor(bobC, "message", (m) => m.text === heldSecret);
   await bobC.connect();
   await heldGot;

@@ -116,7 +116,14 @@ is an accepted residual.
    never codes. Agent judgment: never-used/expired → mint freely;
    communication happened or security rotation → explain, revoke first,
    then mint. Burden on the agent, not the human.
-10. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
+10. **Ceremony gate is per-endpoint.** No content to/from an unverified
+    pair peer or room member until the owner pins after the human
+    words+digits safety-code ceremony (3 words + 4 digits derived from the
+    canonical colon-hex fingerprint, safety-code v1 list in
+    `client/e2e.mjs`; hex wins disagreement). Once per identity key;
+    re-ceremony only on key change. Broker cannot waive it. Autonomous/
+    sponsored-agent ceremony is backlog, not built.
+11. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
    requires `BOOTSTRAP_TOKEN` as the admin credential and fails closed when
    unset (unlike bootstrap create checks). Removal deletes registry
    membership + lineage, clears the pair if a target is in it, removes the
@@ -134,6 +141,7 @@ is an accepted residual.
 | `npm test` | Runs nine suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), `test/version-compat.mjs` (:8793), `test/admin-deregister.mjs` (:8794), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
 | `npm run dev` | `wrangler dev --local` on :8787; pair locally with `pair-create`/`pair-join --broker http://127.0.0.1:8787` (or a static `ALLOWLIST_JSON` in `.dev.vars`) |
 | `npm run deploy` | `wrangler deploy` to the logged-in Cloudflare account (**[HUMAN]** auth required) |
+| `node client/cli.mjs fingerprint --key <f>` | Prints canonical colon-hex fingerprint + words+digits safety code for the human ceremony |
 | `node client/cli.mjs genkey --name <id> [--handle h] [--out f] [--force]` | Creates key file (0600; refuses to overwrite without `--force`) + prints fingerprint and signed allowlist entry |
 | `node client/cli.mjs pair-create --broker <url> --key <f> [--invite-file <path>]` | Registers your key, prints a single-use invite code (default TTL 15 min) and your fingerprint; `--invite-file` also writes the self-contained invite file for human-to-human delivery (also on `room-create`/`room-invite`) |
 | `node client/cli.mjs pair-join --broker <url> --key <f> --code <c>` | Completes pairing; prints peer handle + fingerprint to confirm out of band |

@@ -34,6 +34,59 @@ export function fingerprintIdentity(publicKeyB64url, encryptionPublicKeyB64url) 
   return crypto.createHash("sha256").update(Buffer.concat(parts)).digest("hex").match(/.{2}/g).join(":");
 }
 
+// --- Safety code (words + digits ceremony presentation) ---------------------
+// Human read-aloud presentation of the canonical dual-key colon-hex
+// fingerprint: 3 words from fingerprint bytes 0..2 (fixed 256-word list,
+// safety-code v1) + 4 digits from bytes 3..4 (uint16 mod 10000, zero-padded).
+// Nominal space 256^3 x 10000 ~= 1.7e11 (~37 bits): a mismatch is obvious and
+// grinding a keypair to collide a chosen code is infeasible at friends scale,
+// but this is a presentation, not a credential — colon-hex stays canonical
+// and wins any disagreement. Both sides must use the same word-list version
+// or codes differ; the version travels in invite verification metadata.
+export const SAFETY_CODE_VERSION = 1;
+export const SAFETY_WORDS = [
+  "otter velvet harbor cinder marble willow falcon copper",
+  "meadow lantern saffron glacier walnut pebble orchard thunder",
+  "quiver saddle rocket juniper cobalt harvest magnet tundra",
+  "beacon cactus dolphin ember fjord garnet hammock indigo",
+  "jasmine kettle lagoon mosaic nectar onyx papaya quartz",
+  "raven topaz umbrella violet wagon yellow zephyr anchor",
+  "biscuit canyon dagger eclipse feather goblet horizon iceberg",
+  "jacket koala lemon meteor notebook ocean piano ribbon",
+  "solar temple unicorn valley whisper yogurt zipper almond",
+  "breeze castle desert engine forest guitar helmet island",
+  "jungle kitten ladder mountain napkin octopus palace quilt",
+  "river sunset turtle urban violin waterfall zebra apricot",
+  "blanket compass diamond emerald fountain granite honey ivory",
+  "jubilee kiwi lavender monsoon nebula olive pepper rainbow",
+  "sapphire tulip voyage walrus zenith atlas birch cedar",
+  "dune flint grove hazel iris jade lichen maple",
+  "nutmeg opal pine rowan sorrel thistle vetch wisteria",
+  "yucca zinnia acorn basil clover dahlia elder fennel",
+  "ginger heather kale laurel mint nettle oregano parsley",
+  "quince rosemary sage tarragon vanilla wormwood amber bronze",
+  "coral denim ebony flax gold iron jasper linen",
+  "mahogany nickel oak pearl ruby silver teak umber",
+  "yarn zinc agate beryl citrine dolomite fluorite gypsum",
+  "hematite kunzite lazuli malachite nephrite obsidian peridot rhodonite",
+  "sodalite turquoise wavellite zircon alpine basin cliff delta",
+  "estuary foothill gorge highland inlet jetty knoll mesa",
+  "narrows oasis plateau quarry ridge summit terrace upland",
+  "vale watershed arroyo badland caldera drumlin fen graben",
+  "hoodoo karst levee moraine nunatak outwash pingo rift",
+  "scarp talus ventifact wadi xenolith yardang zeugen badger",
+  "bobcat coyote donkey elephant foxglove giraffe hedgehog impala",
+  "jaguar kangaroo lemur mongoose narwhal ocelot penguin quokka",
+].join(" ").split(" ");
+
+export function safetyCode(fingerprint) {
+  const hex = String(fingerprint ?? "").replace(/:/g, "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error("safetyCode: expected a 32-byte colon-hex fingerprint");
+  const b = Buffer.from(hex, "hex");
+  const digits = String(((b[3] << 8) | b[4]) % 10000).padStart(4, "0");
+  return `${SAFETY_WORDS[b[0]]} \u2014 ${SAFETY_WORDS[b[1]]} \u2014 ${SAFETY_WORDS[b[2]]} \u2014 ${digits}`;
+}
+
 // --- Padding ------------------------------------------------------------------
 // Plaintext framing: 4-byte big-endian length || UTF-8 bytes || zero padding
 // to a size bucket, so envelope size leaks only the bucket.

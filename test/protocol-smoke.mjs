@@ -50,8 +50,11 @@ async function waitPendingZero(timeoutMs = 4000) {
   return false;
 }
 
+const pairIdentities = {};
 function makeClient(identity) {
-  const c = new RelayClient({ url: WS_URL, identity, autoReconnect: false, pingMs: 0 });
+  pairIdentities[identity.id] = identity;
+  const trusted = Object.fromEntries(Object.values(pairIdentities).map((i) => [i.id, i.fingerprint]));
+  const c = new RelayClient({ url: WS_URL, identity, autoReconnect: false, pingMs: 0, trusted });
   c.on("error", () => {}); // tests attach their own listeners; avoid EventEmitter throw
   return c;
 }
@@ -66,6 +69,7 @@ try {
   const alice = generateIdentity("alice", "alice");
   const bob = generateIdentity("bob", "bob");
   const mallory = generateIdentity("mallory", "mallory");
+  pairIdentities.alice = alice; pairIdentities.bob = bob; // ceremony pins (out-of-band fingerprints)
   // Static strict mode: entries carry the identity-signed encryption-key statement clients verify.
   const allowlist = [alice, bob].map(allowlistEntry);
 

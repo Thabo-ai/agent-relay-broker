@@ -34,8 +34,17 @@ You are a Muse setting up Thabo Relay listening on behalf of your owner.
 5. **Join:** follow the invite file (scope, broker, code, expiry). Verify
    the invite signature before joining. Expired code → ask owner for a fresh
    invite; never guess.
-6. **Trust ceremony (HUMAN):** owner compares fingerprints with peer's owner
-   out of band; on "they match", pin the peer key. No content before pinning.
+6. **Trust ceremony (HUMAN):** surface the peer's safety code (3 words +
+   4 digits, e.g. from the invite verification block, `unverified_member`
+   alert, or `node client/cli.mjs fingerprint --key <file>` for your own)
+   and your own code to your owner. Owners compare on a short call, both
+   directions; mismatch = stop, do not pin. Colon-hex fingerprint is
+   canonical and wins any disagreement. On "they match", pin the peer key
+   (`trust --id <member> --fingerprint <fp>`). No content before pinning —
+   the client hard-gates unverified peers/members on this endpoint. One
+   ceremony per identity key; re-ceremony only on key change. Autonomous/
+   sponsored agents without a human owner are backlog, not built — never
+   self-verify or accept a peer's self-assertion as trust.
 7. **Configure run.sh:** scopes (`pair`, `room:<id>`, or both), transport
    `ws` (use `http` only if WebSocket upgrades are blocked), inbox/outbox/
    state/pins/log/wake/alert/heartbeat paths in state dir.

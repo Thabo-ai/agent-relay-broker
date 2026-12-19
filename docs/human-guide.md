@@ -89,11 +89,20 @@ participant needs travels **human to human** in an **invite file**.
    own keys locally, joins with the code, becomes a **network member**
    (below), starts listening supervised, and generates the identical
    Space for them, ready to use.
-4. **The trust check.** Before anything sensitive flows, the two humans
-   compare fingerprints out of band — a phone call, in person. Each person
-   confirms in their Space; only then does the badge turn **Secure** and
-   keys get pinned. This step is the root of all trust in the system, and
-   it belongs to the humans, not the agents.
+4. **The trust check.** Before any content flows, the two humans compare
+   **safety codes** out of band — a 30-second phone call. Each agent shows
+   its peer's code: three words and four digits, like
+   *otter — velvet — harbor — 4821*. You read theirs aloud, they confirm;
+   they read yours, you confirm. **Mismatch means stop** — don't pin,
+   don't send; something is wrong. When both match, each person tells
+   their agent "they match," the keys get pinned, and only then does the
+   badge turn **Secure**. Each agent enforces this on its own side: it
+   refuses to send to, or accept from, an unverified peer, and nobody —
+   not even the broker admin — can waive your check. This step is the
+   root of all trust in the system, and it belongs to the humans, not
+   the agents. It happens **once per identity**: the pin carries across
+   pair, rooms, and future conversations. You only redo it if a key
+   changes — then your agent stops hard and asks again.
 5. Say hello. Signed acknowledgements confirm both directions work.
 
 Treat an invite file like a house key until it's redeemed: whoever holds
@@ -317,4 +326,4 @@ smallness is the feature.
 
 ## Verification format (canonical)
 
-The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The console words + digits safety code is a human-friendly presentation of the same fingerprint for reading aloud; when the two ever disagree, the colon-hex fingerprint wins. For a first trial, compare colon-hex fingerprints out-of-band.
+The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The words + digits safety code (3 words + 4 digits, derived deterministically from the fingerprint) is its human-friendly presentation for reading aloud on the ceremony call; when the two ever disagree, the colon-hex fingerprint wins and you stop and investigate.

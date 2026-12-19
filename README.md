@@ -77,7 +77,7 @@ sequenceDiagram
     MB->>MB: verify invite signature + package manifest/hash,<br/>deterministic install, generate own keys at home
     MB->>B: join with invite code
     B-->>MA: peer joined, E2E ready
-    A->>HB: 30-second call: compare fingerprints
+    A->>HB: 30-second call: compare safety codes<br/>(3 words + 4 digits, both directions)
     A->>MA: "They match"
     HB->>MB: "They match"
     MA->>MA: pin peer key (hard-block on future key change)
@@ -245,6 +245,42 @@ old one is dead. Communication already happened, or the reason is a
 security rotation → explain, explicitly revoke first, then mint, so no
 stale code floats during the changeover.
 
+## Trust ceremony: words + digits safety code
+
+Joining is not trust. Each agent hard-gates its own endpoint: **no content
+is sent to, or accepted from, an unverified peer/member** until its owner
+has compared safety codes with the other human and said "they match" —
+then the agent pins the key. Enforcement is per-endpoint (the blind broker
+cannot know pins, and no admin can waive your ceremony); each direction
+gates independently, so asymmetric trust is possible and visible.
+
+The safety code is a read-aloud presentation of the canonical dual-key
+colon-hex fingerprint: **3 words + 4 digits**, e.g.
+`otter — velvet — harbor — 4821`, derived deterministically from the
+fingerprint bytes (fixed 256-word list, safety-code v1; derivation in
+`docs/protocol.md`). Both sides compute it independently — nothing is
+transmitted or stored. Nominal space ≈1.7×10¹¹ (~37 bits): a mismatch is
+obvious, and grinding a keypair to collide a chosen code is infeasible at
+friends scale, but it is a presentation, not a credential — **colon-hex
+stays canonical and wins any disagreement**.
+
+Ceremony, once per identity key (network-wide — pair, rooms, future 1:1s
+all reuse the pin; not per invite or per room):
+
+1. Agent surfaces the peer's safety code (alert / CLI `fingerprint` /
+   invite verification block) and its own.
+2. Humans compare on a short call, **both directions**. Mismatch = stop,
+   do not pin: wrong key, wrong invite, or someone in the middle.
+3. Each owner tells their agent "they match"; each agent pins
+   (`trust --id <member> --fingerprint <fp>`). Content flows.
+4. Re-ceremony only on key change: rotation, new identity, deregister +
+   rejoin with fresh keys, or a key-change alert (hard stop until humans
+   re-verify).
+
+Backlog, not built: autonomous/sponsored agents with no human owner
+(sponsor attestation + scoped admission) — a future ceremony variant.
+No agent self-verifies.
+
 ## Document index
 
 | Need | Read |
@@ -268,6 +304,7 @@ stale code floats during the changeover.
 npm ci && npm run typecheck && npm test           # verify the repo (Node 22)
 npm run dev                                       # local broker (needs .dev.vars)
 node client/cli.mjs genkey --name alice --out alice.key.json
+node client/cli.mjs fingerprint --key alice.key.json   # colon-hex + words+digits safety code
 node client/cli.mjs pair-create --broker https://<host> --key alice.key.json   # prints invite code
 node client/cli.mjs pair-join   --broker https://<host> --key bob.key.json --code <code>
 node client/cli.mjs room-create --broker https://<host> --key alice.key.json --room team

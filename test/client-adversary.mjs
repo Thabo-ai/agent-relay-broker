@@ -10,7 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
-  generateIdentity, RelayClient, buildSignedEnvelope, assertSecureUrl, PinStore, ackCanonical, buildIndabaInvite, verifyIndabaInvite,
+  generateIdentity, RelayClient, buildSignedEnvelope, assertSecureUrl, PinStore, ackCanonical, buildIndabaInvite, verifyIndabaInvite, safetyCode, SAFETY_WORDS, SAFETY_CODE_VERSION, fingerprintIdentity, canonicalJson,
 } from "../client/client.mjs";
 import { acquireLock, writeFileAtomic } from "../client/fsutil.mjs";
 import { startFakeBroker, memberRecord } from "./fakebroker.mjs";
@@ -29,6 +29,21 @@ function record(name, ok, detail = "") {
   record("indaba invite tampering detected", verifyIndabaInvite(tampered) === false);
   const swapped = { ...invite, inviter: { ...invite.inviter, publicKey: generateIdentity("mallory", "mallory").publicKey } };
   record("indaba invite key swap detected", verifyIndabaInvite(swapped) === false);
+  record("indaba invite carries safety code + word-list version",
+    invite.verification.safetyCode === safetyCode(inviter.fingerprint) && invite.verification.safetyCodeVersion === SAFETY_CODE_VERSION);
+  const safetyTampered = { ...invite, verification: { ...invite.verification, safetyCode: "otter \u2014 velvet \u2014 harbor \u2014 0000" } };
+  record("indaba safety-code tampering detected", verifyIndabaInvite(safetyTampered) === false);
+  // Old invite (pre-safety-code): strip fields and re-sign as the old builder did.
+  const { signature: _s, ...unsignedOld } = invite;
+  const oldInvite = { ...unsignedOld, verification: { canonical: invite.verification.canonical, ceremony: "old" } };
+  oldInvite.signature = crypto.sign(null, Buffer.from(`indaba-invite:v3:${canonicalJson(oldInvite)}`, "utf8"), crypto.createPrivateKey(inviter.privateKeyPem)).toString("base64url");
+  record("old indaba invite without safety code still verifies", verifyIndabaInvite(oldInvite) === true);
+  record("safety code derivation is deterministic (vector)",
+    safetyCode("00:01:02:03:04:" + "00:".repeat(26) + "00") === "otter \u2014 velvet \u2014 harbor \u2014 0772");
+  record("safety word list v1: 256 unique words", SAFETY_WORDS.length === 256 && new Set(SAFETY_WORDS).size === 256);
+  const codes = new Set(Array.from({ length: 200 }, () => safetyCode(generateIdentity("x").fingerprint)));
+  record("distinct fingerprints give distinct safety codes (200 sample)", codes.size === 200, `${codes.size}/200`);
+  record("safetyCode rejects malformed fingerprint", (() => { try { safetyCode("nope"); return false; } catch { return true; } })());
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-"));
@@ -111,8 +126,8 @@ async function run() {
     fb.addMember(alice, plainRecord(alice));
     fb.addMember(bob, plainRecord(bob));
     const pinFile = f("alice-pins.json");
-    const a = new RelayClient({ url: fb.url, identity: alice, autoReconnect: false, allowPlaintext: true, pinStoreFile: pinFile });
-    const b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, allowPlaintext: true });
+    const a = new RelayClient({ url: fb.url, identity: alice, autoReconnect: false, allowPlaintext: true, pinStoreFile: pinFile, trusted: { bob: fingerprintIdentity(bob.publicKey) } });
+    const b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, allowPlaintext: true, trusted: { alice: fingerprintIdentity(alice.publicKey) } });
     const ta = track(a), tb = track(b);
     a.connect(); b.connect();
     await Promise.all([a.ready, b.ready]);
@@ -170,8 +185,8 @@ async function run() {
     fb.addMember(alice); fb.addMember(bob);
     const pinsA = f("e2e-alice-pins.json");
     const stateB = f("e2e-bob-state.json");
-    const a = new RelayClient({ url: fb.url, identity: alice, autoReconnect: false, pinStoreFile: pinsA, e2eStateFile: f("e2e-alice-state.json") });
-    let b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, e2eStateFile: stateB });
+    const a = new RelayClient({ url: fb.url, identity: alice, autoReconnect: false, pinStoreFile: pinsA, e2eStateFile: f("e2e-alice-state.json"), trusted: { bob: bob.fingerprint } });
+    let b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, e2eStateFile: stateB, trusted: { alice: alice.fingerprint } });
     const ta = track(a); let tb = track(b);
     a.connect(); b.connect();
     await Promise.all([a.ready, b.ready]);
@@ -186,7 +201,7 @@ async function run() {
     // replay after restart, from persisted high-water mark
     const routedToBob = fb.routed.filter((r) => r.to === "bob" && r.frame.type === "message").map((r) => r.frame);
     b.close(); await sleep(100);
-    b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, e2eStateFile: stateB });
+    b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false, e2eStateFile: stateB, trusted: { alice: alice.fingerprint } });
     tb = track(b);
     b.connect(); await b.ready;
     for (const fr of routedToBob) fb.deliver("bob", fr);
@@ -254,12 +269,35 @@ async function run() {
     a.close(); b.close(); await fb.stop();
   }
 
+  // ---- pair hard gate: no content before human ceremony pin ----
+  {
+    const fb = await startFakeBroker({ scope: "pair:fake", e2eReady: true });
+    fb.addMember(alice); fb.addMember(bob);
+    const a = new RelayClient({ url: fb.url, identity: alice, autoReconnect: false });
+    const b = new RelayClient({ url: fb.url, identity: bob, autoReconnect: false });
+    const ta = track(a), tb = track(b);
+    a.connect(); b.connect(); await Promise.all([a.ready, b.ready]);
+    const gate = throwsCode(() => a.sendToHandle("bob", "too soon"));
+    fb.deliver("alice", buildSignedEnvelope(bob, { to: "alice", destination: "alice", payload: "too soon inbound" }));
+    await sleep(200);
+    record("unverified pair peer: send refused unverified_peer, inbound dropped",
+      gate === "unverified_peer" && ta.events.some((e) => e.ev === "unverified_member" && e.x.safetyCode === safetyCode(bob.fingerprint)) &&
+      !ta.events.some((e) => e.ev === "message"));
+    a.trustMember("bob", bob.fingerprint); b.trustMember("alice", alice.fingerprint);
+    await sleep(100);
+    a.sendToHandle("bob", "after ceremony");
+    record("after pinning, pair content flows", await until(() => tb.events.some((e) => e.ev === "message" && e.x.text === "after ceremony")));
+    a.close(); b.close(); await fb.stop();
+  }
+
   // ---- CLI sanity: genkey refuses overwrite ----
   {
     const key = f("cli.key.json");
     const cli = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "client", "cli.mjs");
     const r1 = spawnSync(process.execPath, [cli, "genkey", "--name", "z", "--out", key], { encoding: "utf8" });
     const r2 = spawnSync(process.execPath, [cli, "genkey", "--name", "z", "--out", key], { encoding: "utf8" });
+    const r3 = spawnSync(process.execPath, [cli, "fingerprint", "--key", key], { encoding: "utf8" });
+    record("CLI fingerprint prints colon-hex + safety code", r3.status === 0 && /fingerprint \(canonical/.test(r3.stdout) && /safety code/.test(r3.stdout), r3.stdout.trim().split("\n").at(-1));
     record("genkey creates a 0600 key and refuses to overwrite without --force",
       r1.status === 0 && (fs.statSync(key).mode & 0o777) === 0o600 && r2.status !== 0);
   }

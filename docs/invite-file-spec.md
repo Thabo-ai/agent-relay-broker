@@ -97,7 +97,7 @@ traffic until keys rotate.
 
 ## Verification format (canonical)
 
-The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The console words + digits safety code is a human-friendly presentation of the same fingerprint for reading aloud; when the two ever disagree, the colon-hex fingerprint wins. For a first trial, compare colon-hex fingerprints out-of-band.
+The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). Indaba v3 invites also carry, inside the signed JSON, `verification.safetyCode` (3 words + 4 digits derived from the inviter fingerprint, safety-code v1) and `verification.safetyCodeVersion`; verification rejects a safety code that does not match the derivation. Older invites without the fields still verify — the receiving agent derives the code locally. The safety code is a human-friendly presentation for the ceremony call; when it and the colon-hex ever disagree, the colon-hex fingerprint wins and the ceremony stops.
 
 ## Coexistence and revocation
 

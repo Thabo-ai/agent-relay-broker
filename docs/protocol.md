@@ -514,11 +514,24 @@ and per member: Ed25519 `publicKey`, `encryptionPublicKey`, `enckeyTs`,
 the scope's `e2eRequired` flag is persisted too (so a later broker claim of
 `e2eReady:false` yields `downgrade_claimed` and the client stays E2E).
 
-- First sight of a member is pinned (TOFU). A pair peer is usable after
-  TOFU; a **room member is unverified** until a human confirms its
-  fingerprint (`trust`, or `trusted: {id: fingerprint}`): no sender key is
-  distributed to, and no frames are accepted from, an unverified room
-  member (`unverified_member` / `unverified_inbound` events).
+- First sight of a member records its key (TOFU pin) but **unverified**:
+  pair peer and room member alike, no content is sent to or accepted from
+  an unverified member, and no sender key is distributed to one, until a
+  human confirms its fingerprint (`trust`, or
+  `trusted: {id: fingerprint}`) after the out-of-band ceremony
+  (`unverified_member` / `unverified_inbound` events; pair send throws
+  `unverified_peer`). Enforcement is per-endpoint in the client; the
+  broker neither knows pins nor can waive the ceremony. One ceremony per
+  identity key; the pin is reused across scopes on that endpoint.
+- **Safety code (words + digits), safety-code v1:** read-aloud presentation
+  of the canonical fingerprint. Take the 32 fingerprint bytes; words =
+  `SAFETY_WORDS[b0]`, `SAFETY_WORDS[b1]`, `SAFETY_WORDS[b2]` from the fixed
+  256-word list in `client/e2e.mjs` (order is normative for v1); digits =
+  `((b3<<8)|b4) mod 10000`, zero-padded to 4. Format
+  `word — word — word — dddd`. Nominal space 256³×10000 ≈ 1.7×10¹¹
+  (~37 bits). Presentation only: colon-hex is canonical and wins any
+  disagreement. Implementations must use the identical v1 list or codes
+  differ; the version travels in invite `verification.safetyCodeVersion`.
 - A changed identity key for a pinned id is a hard `pin_mismatch`: sends to
   and frames from that id are refused until `trust <fingerprint>` adopts the
   pending key. Presence `member_joined` from the broker is never trusted by

@@ -305,10 +305,10 @@ function wireClient(entry) {
     }
   });
   client.on("unverified_member", (m) => {
-    log(`[${scope.tag}] UNVERIFIED member @${m.handle} [${m.id}] fingerprint ${m.fingerprint}; no sender keys shared until trusted (trust --id ${m.id} --fingerprint <fp>)`);
-    inboxEvent(scope, "unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, room: m.room });
-    audit("blocked", { scope: scope.tag, detail: `unverified_member @${m.handle} [${m.id}]` });
-    alert("blocked", scope, { id: m.id, handle: m.handle, detail: `unverified member @${m.handle}; fingerprint ceremony needed before trust` });
+    log(`[${scope.tag}] UNVERIFIED member @${m.handle} [${m.id}] safety code ${m.safetyCode} fingerprint ${m.fingerprint}; no content until trusted (trust --id ${m.id} --fingerprint <fp>)`);
+    inboxEvent(scope, "unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, safetyCode: m.safetyCode, room: m.room });
+    audit("blocked", { scope: scope.tag, detail: `unverified_member @${m.handle} [${m.id}] safety ${m.safetyCode}` });
+    alert("blocked", scope, { id: m.id, handle: m.handle, detail: `unverified member @${m.handle}; safety code ${m.safetyCode}; human ceremony needed before trust` });
   });
   client.on("unverified_inbound", (m) => log(`[${scope.tag}] dropped ${m.type} from unverified @${m.fromHandle}`));
   client.on("gap", (g) => {

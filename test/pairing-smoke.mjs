@@ -116,7 +116,7 @@ try {
   record("create rejected once paired", await rejects(pairCreate(BASE, mallory), "already_paired"));
 
   // Registered pair works for relay, and non-members cannot connect.
-  const mk = (id) => { const c = new RelayClient({ url: WS_URL, identity: id, autoReconnect: false, pingMs: 0 }); c.on("error", () => {}); return c; };
+  const mk = (id) => { const c = new RelayClient({ url: WS_URL, identity: id, autoReconnect: false, pingMs: 0, trusted: { alice: alice.fingerprint, bob: bob.fingerprint } }); c.on("error", () => {}); return c; };
   const aliceC = mk(alice);
   const bobC = mk(bob);
   await Promise.all([aliceC.connect(), bobC.connect()]);
