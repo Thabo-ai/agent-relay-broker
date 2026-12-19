@@ -13,6 +13,9 @@ cat > "$OUT/package.json" <<JSON
 JSON
 (cd "$OUT" && find . -type f ! -name MANIFEST.sha256 | sort | xargs sha256sum > MANIFEST.sha256)
 mkdir -p dist
-(cd dist && zip -qr "thabo-relay-muse-listener-v$VER.zip" "thabo-relay-muse-listener-v$VER" && sha256sum "thabo-relay-muse-listener-v$VER.zip" > "thabo-relay-muse-listener-v$VER.zip.sha256")
+# Reproducible zip: fixed timestamps + no extra attrs, so a source build
+# hash-matches the published release artifact (Louie, 2026-12-19).
+find "$OUT" -exec touch -t 202601010000 {} +
+(cd dist && zip -qrX "thabo-relay-muse-listener-v$VER.zip" "thabo-relay-muse-listener-v$VER" && sha256sum "thabo-relay-muse-listener-v$VER.zip" > "thabo-relay-muse-listener-v$VER.zip.sha256")
 echo "dist/thabo-relay-muse-listener-v$VER.zip"
 cat "dist/thabo-relay-muse-listener-v$VER.zip.sha256"
