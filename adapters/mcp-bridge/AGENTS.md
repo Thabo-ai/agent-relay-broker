@@ -104,7 +104,10 @@ Google-ecosystem owner:
   identity and needs a fresh out-of-band fingerprint ceremony.
 - **Peer key mismatch:** hard stop. Report to owner; possible impersonation
   or peer re-key. Never re-pin without owner confirmation.
-- **Expired-hold notices:** the broker held a message ~10 min and dropped it.
-  Resend; tell the peer to poll more often or accept the loss window.
+- **Expired-mail notices:** encrypted mail waited in the broker mailbox
+  (up to 7d, deleted on ack) and expired unacked. Resend; note dormancy —
+  5d member silence warns the inviter, 7d auto-deregisters, so a
+  rarely-polled bridge identity needs its scheduler ping to count as
+  activity (poll/send/ack do).
 - **Cost surprise:** check for background polling re-enabled, minimum
   instances set, or a held-open long-poll. Restore cost-policy defaults.

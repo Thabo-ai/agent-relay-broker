@@ -67,8 +67,16 @@ You are a Muse setting up Thabo Relay listening on behalf of your owner.
 - **Clock skew / bad signature:** check VM time first; never regenerate
   identity silently — new key = new identity = new ceremony.
 - **Peer key mismatch:** hard stop, report to owner.
-- **Expired-hold notice:** broker held ~10 min and dropped; resend, note
-  listener downtime window from audit log.
+- **Expired-mail notice (`unacked_expired` alert):** encrypted mail waited
+  in the broker mailbox (up to 7d, deleted on ack) and expired unacked;
+  resend, note the recipient's downtime window from the audit log. Sent
+  mail still awaiting acks is tracked in the state file and heartbeat
+  (`unacked.waiting` with expiry estimates).
+- **Dormancy:** 5d of member silence warns the inviter
+  (`dormancy_warning` alert — extend once via `network-extend --id
+  <member>` or let them return); 7d auto-deregisters
+  (`dormancy_evicted`, fresh invite required). A running listener counts
+  as activity; never let supervision lapse for days.
 - **Listener dead:** watchdog restarts; audit log gap + heartbeat staleness
   are the evidence. Report repeated crashes with log tail.
 

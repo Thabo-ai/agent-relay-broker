@@ -6,7 +6,7 @@
 # Node 22 required (CI uses 22); user-space install is fine
 npm ci
 npm run typecheck     # tsc --noEmit; covers src/**/*.ts ONLY (not client/ or test/, which are .mjs)
-npm test              # protocol + pairing + rooms + e2e + client-adversary, 156 checks (npm run smoke = protocol; smoke:rooms; smoke:e2e; smoke:adversary)
+npm test              # ten suites: protocol, pairing, rooms, e2e, http, client-adversary, listener, version-compat, admin-deregister, durability
 npm run dev           # wrangler dev --local, needs .dev.vars
 ```
 
@@ -34,7 +34,8 @@ retries a failed check. Each prints `PASS`/`FAIL` lines and a final
 `N/M ... checks passed`; exit code is 1 if any check failed.
 
 `test/protocol-smoke.mjs` (static allowlist) binds **127.0.0.1:8787**,
-writes `.dev.vars` (throwaway keys, `MESSAGE_TTL_MS=1500`, `DEBUG_STATE=1`,
+writes `.dev.vars` (throwaway keys, `MESSAGE_TTL_MS=1500` +
+`MAILBOX_TTL_MS=1500` — v3 expiry exercises the mailbox TTL — `DEBUG_STATE=1`,
 `PAIR_ID=smoke-pair`) and restores/deletes it afterwards, so it clobbers a
 running dev setup's vars while it runs. Note it does not pass
 `--persist-to`, so the pair DO's sequence counter persists in
@@ -58,7 +59,7 @@ covered: static-mode 409, bad identity fields, reset timestamp skew,
 registry persistence across a DO restart.
 
 `test/rooms-smoke.mjs` (32 checks) runs on **127.0.0.1:8789** with isolated
-storage, `MESSAGE_TTL_MS=3000`, a `BOOTSTRAP_TOKEN`, tight
+storage, `MESSAGE_TTL_MS=3000` + `MAILBOX_TTL_MS=3000`, a `BOOTSTRAP_TOKEN`, tight
 `RATE_LIMIT_PER_IDENTITY_PER_MIN=8` and `INVITE_FAIL_LIMIT_PER_MIN=3`, and a
 random room id per run. Covers: bootstrap lock on room-create and
 pair-create, room-exists, invite throttling, member-minted invites,
@@ -85,6 +86,16 @@ downgrade rejection (`e2e_required` for plaintext/v2 in an E2E-required
 scope), tamper and transplant rejection, pair and room roundtrips, late
 joiner, leaver (rotation on leave), offline key-bundle re-request,
 encryption-key rotation, and the `MAX_ROOMS` room cap. Ports 8787–8790.
+
+`test/durability.mjs` runs on **127.0.0.1:8795** and covers the persisted
+ciphertext mailbox + dormancy: envelope survives a broker restart on the
+same `--persist-to` dir, ack deletes from storage (debug
+`storedPendingCount`), per-scope cap `mailbox_full`, durable expiry notice
+(sender offline at expiry), room unacked-set persistence, dormancy warn
+notice to inviter / extend-once / second-extend refusal / eviction /
+fresh-invite restore, griefing (expiry never evicts), quiet poller never
+evicted — with short overrides (`MAILBOX_TTL_MS`, `DORMANCY_WARN_MS=4000`,
+`DORMANCY_EVICT_MS=7000` in the dormancy phase).
 
 `test/client-adversary.mjs` needs no wrangler: it runs the real client
 against `test/fakebroker.mjs`, an in-process hostile WebSocket broker on an
@@ -115,9 +126,9 @@ operator-facing.
 **Change hold/ack/purge semantics**: touch `routeMessage`, `handleAck`,
 `handleAuth` (redelivery), `expirePending`/`alarm` in the relevant DO.
 This alters at-least-once behavior; update `docs/protocol.md` delivery
-section, `docs/failure-modes.md`, and `docs/agent-instructions.md`. Never
-add persistence of message content (key bundles included — the broker
-relays them sealed and persists none of their content). Signed-envelope
+section, `docs/failure-modes.md`, and `docs/agent-instructions.md`.
+Persistence boundary: only v3 ciphertext *message* envelopes persist
+(mailbox); never persist plaintext or key bundles/control frames. Signed-envelope
 changes must update `messageCanonical` in both `src/worker.ts` and
 `client/client.mjs` plus the canonical-form section of `docs/protocol.md`
 and the landing page. Current canonicals: v2 signed-plaintext, and v3
@@ -173,7 +184,8 @@ and `docs/protocol.md` "implementing a client" if the contract changes.
 - Identity ids and handles are interchangeable as pair `to`; keep them unique
   within the allowlist (`allowlistValid` enforces it) and within each room.
 - Rate-limit/replay/throttle state is in-memory per DO; a restart resets it.
-  Sequence counters and registries are the only persisted coordination state.
+  Persisted state: registries, sequence counters, ciphertext mailbox
+  records, durable notices, registry membership/lastActivity.
 
 **Change onboarding text**: edit `src/landing.ts`. It repeats facts owned elsewhere:
 CLI commands and flags (`client/cli.mjs`), signed-message strings and field names
@@ -194,7 +206,8 @@ must be sufficient to implement a client without it.
 
 ## Known limitations (do not "fix" silently; they are design decisions)
 
-No message persistence/history; one pair per deployment; no room admin
+No message history (ciphertext mailbox is ack-or-expire only, plaintext
+never persisted); one pair per deployment; no room admin
 role beyond creator-only `room-remove`; no in-place identity-key rotation (deferred); no identity-key revocation (encryption-key and room
 sender-key rotation exist); rate limits are in-memory damping, not quotas.
 E2E caveats: scopes without full encryption-key coverage are still

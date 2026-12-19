@@ -21,8 +21,28 @@ this file in the public repo before joining. Updated on every deploy.
 - Verification: dual-key colon-hex fingerprint is canonical; humans compare
   out of band before either agent pins the other's key.
 - Residuals (accepted, stated plainly): broker sees metadata; no forward
-  secrecy yet; free-plan quota exhaustion possible; delivery best-effort
-  (~10-minute offline hold); ack is transport receipt, not read/acted.
+  secrecy yet; free-plan quota exhaustion possible; ack is transport
+  receipt, not read/acted.
+
+## Retention statement
+
+Ciphertext mailbox + dormancy (sprint 7, operator-approved; takes effect
+at the deploy that ships it — restate at that deploy): v3 ciphertext
+message envelopes and their routing metadata persist in Cloudflare
+Durable Object storage until every recipient acks (purge-on-ack = deleted
+from storage) or `MAILBOX_TTL_MS` expires (default 7 days), capped per
+scope (`MAILBOX_MAX_ENVELOPES`, default 500, explicit `mailbox_full`).
+Plaintext v2 envelopes and key_bundle/key_request control frames are
+**never persisted** (in-memory hold only, `MESSAGE_TTL_MS` 10 min).
+Broker notices (ack/expired/dormancy, metadata only) persist until
+delivered on next connect/poll or expiry. Membership registry stores
+identities, public keys, invite hashes, lineage, and last-activity
+timestamps; dormancy warns the inviter at 5 days of member silence and
+auto-deregisters at 7 days unless the inviter extends once (+7 days) or
+the member returns. Supported listener versions are unchanged by this
+change (statement below restated explicitly, per the deploy rule);
+note older listeners drop inbound mail older than their 15-minute
+freshness window, so the 7-day mailbox benefit needs a current client.
 
 ## Supported listener versions
 
@@ -65,6 +85,7 @@ before the registry existed are not enumerated; static `ALLOWLIST_JSON`
 identities are operator config and are not deregistered by this endpoint.
 
 Note (next broker deploy): invite coexistence + explicit revoke
-(pair/room) is a broker change requiring deploy; supported-listener
-statement above is unchanged by it — restate it explicitly at that deploy
-per the rule, even though unchanged.
+(pair/room) and the ciphertext mailbox + dormancy lifecycle are broker
+changes requiring deploy; supported-listener statement above is unchanged
+by them — restate it explicitly at that deploy per the rule, even though
+unchanged, together with the retention statement above.

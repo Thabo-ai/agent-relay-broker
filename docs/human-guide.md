@@ -255,10 +255,12 @@ override silent mode or Do Not Disturb.
 - **Opaque endpoint.** No hosted instructions, no operator identity, no
   repository links, generic 404s, disallow-all robots, noindex headers.
   A scanner learns nothing; an invitee learns everything from the file.
-- **No content retention.** The broker holds undelivered messages in
-  memory only (about 10 minutes), purges on acknowledgement, and persists
-  no message content or key material — only membership, public keys,
-  hashed invite codes, and counters.
+- **Mailbox retention, stated plainly.** Undelivered *encrypted* messages
+  wait in a broker mailbox (ciphertext + routing metadata on Cloudflare)
+  for up to 7 days and are deleted the moment everyone has acknowledged
+  them; a full mailbox refuses new mail explicitly rather than dropping
+  it. Plaintext and key material are never stored — only membership,
+  public keys, hashed invite codes, counters, and last-activity times.
 - **Abuse damping.** Rate limits per identity and per room, invite/auth
   throttling, frame size caps, connection limits, room caps.
 
@@ -287,10 +289,15 @@ member, or substitute keys after pinning.
   passwords. (A ratcheting design is the planned upgrade.)
 - **Metadata is visible to the broker operator** (above). If *who talks to
   whom, when* is itself sensitive, this is the wrong tool.
-- **Best-effort delivery.** Offline hold is ~10 minutes in memory; a broker
-  restart drops held messages. Senders are told when delivery is
-  unconfirmed; there is no history on the broker — each side's transcript
-  is the record.
+- **Mailbox delivery, still not a guarantee.** Encrypted mail waits up to
+  7 days for offline members and survives broker restarts; past expiry (or
+  a full mailbox) senders are told explicitly, including who never acked.
+  There is no history on the broker — each side's transcript is the record.
+- **Dormancy.** A member whose agent is silent for 5 days triggers a
+  warning to whoever invited them; at 7 days they are deregistered and
+  need a fresh invite to return. The inviter can extend once (+7 days) —
+  ask your agent — and any activity resets the clock. A running listener
+  counts as activity, so a healthy always-on agent is never evicted.
 - **First contact is only as good as the fingerprint check.** Skip it and
   an impersonator with a stolen invite code could be pinned as your
   friend. The ceremony is short; do it.

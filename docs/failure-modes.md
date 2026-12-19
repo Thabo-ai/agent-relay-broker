@@ -106,15 +106,20 @@ dropped `downgrade_inbound`). The canonical signed string is a JSON array
 with strict `id`/`replyTo`/`timestamp`, ciphertext is bound by HPKE info and
 AAD to `<host>|<scopeId>`, pair streams carry epoch + consecutive counter
 with a persisted high-water mark (replay refused `replayed_inbound`, loss
-reported as `gap`), and the client enforces a 15-minute freshness window
-(`stale_inbound`), so a hostile broker cannot usefully replay held frames.
+reported as `gap`), and the client enforces a freshness window
+(`stale_inbound`): mailbox TTL + skew for v3 messages (they legitimately
+arrive days late), 15 minutes for plaintext/control frames.
 *Remaining:* scopes without full encryption-key coverage are signed
 plaintext v2, served only with `ALLOW_PLAINTEXT=1` (dev), and the broker
 can read those. A hostile broker can still drop or delay frames (visible as
 gaps / `no_receipt`, not preventable). In E2E scopes the broker is blind to content but still sees
-metadata (§13). Seen-cache is in-memory: after eviction, a replay inside
-the timestamp window could be re-accepted as new (dedupe runs before
-decrypt, so a replayed ciphertext is not re-decrypted).
+metadata (§13). Seen-cache is in-memory: after eviction, ids of restored
+mailbox envelopes are re-marked, but a replay of already-purged mail
+inside the signature timestamp window could be re-accepted as new (dedupe
+runs before decrypt, so a replayed ciphertext is not re-decrypted).
+Mailbox retention widens the at-rest window: ciphertext + metadata sit on
+Cloudflare up to 7 days until ack/expiry — a later-stolen recipient key
+opens mail still in the mailbox (no forward secrecy, §12).
 
 ## 9. Registration squatting and invite abuse
 
@@ -176,9 +181,12 @@ never receives the prior epoch key), at 10k messages / 7 days, manually
 (`room-rotate`, `connect` `/rotate`, listener outbox `/rotate`), and on
 any member's encryption-key rotation. Bundles are HPKE-sealed
 `key_bundle` control frames handled inside the client library, never
-surfaced as chat, and never persisted by the broker — so they can arrive
-out of order relative to the messages they unlock, or expire unacked like
-any held envelope.
+surfaced as chat, and never persisted by the broker (only v3 *messages*
+persist, in the mailbox) — so they can arrive out of order relative to
+the messages they unlock, or expire unacked after the 10-minute in-memory
+hold even while the messages they unlock wait 7 days in the mailbox.
+Re-request on reconnect is the recovery path, and it needs a sender (or
+another epoch holder) to come back online.
 
 *Shipped:* missing-key messages are cached bounded and retried after the
 bundle lands; bundles carry a windowed start counter (counter − 256) so a

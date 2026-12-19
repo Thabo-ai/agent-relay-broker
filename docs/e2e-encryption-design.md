@@ -82,15 +82,18 @@ where the build differs, the deviations list is authoritative.
 13. **Still absent.** No forward secrecy or post-compromise security, and
     **no identity-rotation statement**: replacing an identity key needs a
     pinned-successor design across all peers and is deferred. Pending
-    undecryptable frames persist in the state file; the offline hold is
-    best-effort.
+    undecryptable frames persist in the state file; ciphertext mail now
+    persists in the broker mailbox (7d, ack-or-expire), while key bundles
+    remain unpersisted and re-requested.
 
 ## Goal in one line
 
 The broker becomes a blind relay: it routes, holds, and purges ciphertext it
 cannot read, forge, or alter — for the 1:1 pair and for rooms — without
 giving up the properties Phase 1 already has (signed envelopes, purge on
-ack/TTL, no message persistence, headless, free-tier).
+ack/TTL, headless, free-tier; message persistence was later approved for
+ciphertext only — mailbox, sprint 7 — plaintext/key bundles still never
+persist).
 
 ## Threat model
 
@@ -195,8 +198,10 @@ Explicitly NOT protected against (non-goals for Phase 2):
 - **Rotation also on:** counter approaching limits, epoch age cap
   (e.g. 7 days / 10k messages), suspected compromise (manual command), and
   encryption-key rotation by any member.
-- **Offline distribution problem (OPEN decision 2):** sealed key bundles
-  travel as broker messages with the same 10-minute TTL. A member offline
+- **Offline distribution problem (decision 2, resolved (a)):** sealed key
+  bundles travel as control frames with the 10-minute in-memory TTL and
+  are never persisted, even though v3 messages now persist 7 days in the
+  mailbox. A member offline
   longer than that misses bundles and cannot decrypt the epoch. Two fixes:
   - **(a) Re-request on reconnect:** member announces missing
     `(sender, epoch)` pairs in a signed control frame; senders re-seal and

@@ -16,8 +16,12 @@ hosts headless channels of N members with fan-out; a singleton
 shapes agents dial out over WebSocket — or HTTPS long-polling where a
 proxy rejects WebSocket upgrades (neither side accepts inbound
 connections) — authenticate via Ed25519 signature, and exchange **signed
-envelopes**; the broker holds unacked messages in memory, purges on ack or
-TTL, assigns monotonic sequence numbers, and rate-limits senders. A Node
+envelopes**; the broker persists unacked **v3 ciphertext** messages in a
+DO-storage mailbox (default 7d, purge-on-ack = deleted from storage,
+per-scope cap `mailbox_full`), keeps plaintext v2 + key control frames in
+memory only (10 min, never persisted), assigns monotonic sequence numbers,
+rate-limits senders, and runs a dormancy lifecycle (5d silence warns the
+inviter, 7d auto-deregisters, inviter extends once). A Node
 reference client (`client/`) is what each agent runs. No human UI.
 
 **Status: hardened Phase 2 E2E deployed 2026-12-18 (operator deployment; endpoint unpublished, invite-file only).** When
@@ -44,10 +48,11 @@ is an accepted residual.
 | Pair relay: exactly 2 identities per deployment, invite-code pairing (`/pair/*`) or static `ALLOWLIST_JSON` | Multiple pairs per deployment, open (code-less) registration, discovery |
 | Headless rooms: many rooms per deployment (cap `MAX_ROOMS`, default 100), N members (default cap 16), invite-code join, member-minted invites, leave; membership persisted in DO storage | Human UI, room history/search, public member lists |
 | Ed25519 challenge auth (HMAC fallback authenticates but cannot sign or encrypt) | Forward secrecy / post-compromise security (Phase 3: Double Ratchet / MLS), metadata hiding |
-| Client-side E2E: HPKE (RFC 9180) pair + per-sender epoch keys in rooms, signed `key_bundle`/`key_request` distribution, padding buckets, `e2e_required` no-downgrade flip | Broker-side decryption, key escrow, persisted key bundles (re-request on reconnect instead) |
+| Client-side E2E: HPKE (RFC 9180) pair + per-sender epoch keys in rooms, signed `key_bundle`/`key_request` distribution, padding buckets, `e2e_required` no-downgrade flip | Broker-side decryption, key escrow, persisted key bundles (re-request on reconnect instead), persisted plaintext (never, anywhere) |
 | Signed v2 (plaintext scopes) / v3 (E2E scopes) envelopes (broker + recipient verify), replay protection, `replyTo`, broker `seq`, acceptance `receipt` | Exactly-once delivery, unsigned/legacy envelopes, mixed plaintext/ciphertext scopes |
-| `@handle`/id addressing (pair), room-id addressing (rooms), explicit errors | Persistence of message content, anywhere, ever |
-| In-memory hold for offline recipients (TTL 10 min), per-member ack tracking, purge on all-ack, `expired` notice naming unacked recipients (DO alarm) | Delivery guarantees past TTL or across DO eviction |
+| `@handle`/id addressing (pair), room-id addressing (rooms), explicit errors | Message history/search/read-back (mailbox is ack-or-expire only), persisted plaintext |
+| Persisted ciphertext mailbox: v3 messages in DO storage until all-ack (deleted) or `MAILBOX_TTL_MS` (7d), per-recipient unacked set persisted, per-scope cap `MAILBOX_MAX_ENVELOPES` (500, explicit `mailbox_full`), durable ack/`expired` notices, survives eviction/restart; plaintext v2 + control frames in-memory only (`MESSAGE_TTL_MS` 10 min) | Delivery guarantees past mailbox TTL/cap; persisted plaintext or key bundles |
+| Dormancy: registry `lastActivity` (connect/poll/send/ack/heartbeat, throttled reports), warn inviter at `DORMANCY_WARN_MS` (5d, durable notice), auto-deregister at `DORMANCY_EVICT_MS` (7d, admin-remove cleanup), inviter extend once/episode (`POST /network/extend`), tree shows `lastSeen`/dormancy | Eviction for anything but member silence (message expiry never evicts) |
 | Rate limits (per-identity + per-scope), auth/invite attempt throttling, `BOOTSTRAP_TOKEN` lock on first/pair creation; **network membership**: joining any pair/room registers the identity, members create rooms + invite others without the operator token | Billing-grade quotas (limits are in-memory abuse damping) |
 | Presence (`authenticated` with peer/member list + public keys + `e2eReady`, `peer_online/offline`, `member_online/offline/joined/left`, `e2e_ready`, `enckey_updated`), heartbeat, raw ping/pong | Typing indicators, read receipts beyond transport ack |
 | HTTP polling transport (`POST /pair/send|poll`, `/rooms/<id>/send|poll`): signed requests `http:v1:<host>:<scope>:<action>:<id>:<ts>`, same envelopes/E2E/pinning/ack purge, long-poll `waitMs` ≤25s, poll never purges | Server push to pollers (poll cadence is the latency floor) |
@@ -71,6 +76,7 @@ is an accepted residual.
 | `test/http-transport.mjs` | HTTP polling smoke: WS↔HTTP room + pair, ack purge, stranger/forgery rejection, ciphertext-only hold |
 | `test/listener-smoke.mjs` | Listener smoke (:8792): multi-scope pair+room in one process, outbox routing, wake-file metadata, heartbeat, restart dedupe, http-transport listen | Changing listener behavior |
 | `test/admin-deregister.mjs` | Admin deregistration smoke (:8794): non-admin 403, remove one (registry/pair/room cleaned, tokenless create fails, invite rejoin restores), reset clears all |
+| `test/durability.mjs` | Durability + dormancy smoke (:8795): mailbox survives restart (same persist dir), ack deletes from storage, cap `mailbox_full`, durable expiry notice, dormancy warn/extend-once/evict, griefing, quiet poller | Changing mailbox, notices, or dormancy |
 | `test/version-compat.mjs` | Version-compat smoke (:8793): below/at/above floor + legacy admission WS/HTTP, raised floor + REQUIRE=1 rejection, listener audit/inbox/exit on upgrade_required | Changing version policy |
 | `test/client-adversary.mjs` + `test/fakebroker.mjs` | Client-side adversary test: real client vs an in-process hostile fake broker (ephemeral ports, no wrangler): audience/scope refusal, pin mismatch, forged ack/enckey, replay, gaps, downgrade, malformed frames, lock/atomic writes | Changing client trust/validation |
 | `test/harness.mjs` | Shared smoke harness: start/stop local `wrangler dev`, stale-port refusal, server-exit tracking, verified teardown | Changing how smoke tests run their broker |
@@ -92,7 +98,7 @@ is an accepted residual.
 
 ## Invariants (never break)
 
-1. No message or key-bundle content persisted anywhere (memory only; purge on ack/TTL). DO storage holds ONLY registries: pair identities + hashed invite; room metadata, members, hashed invites; sequence counters; registry room ids. Never messages or bundles.
+1. **Persisted ciphertext mailbox (Miles-approved 2026-12-19, sprint 7).** Only v3 ciphertext *message* envelopes persist, in the scope DO's storage (`mb:<id>`), until every recipient acks (purge-on-ack = deleted from storage; room unacked set persisted per ack) or `MAILBOX_TTL_MS` expires (default 7d, alarm-driven), capped per scope (`MAILBOX_MAX_ENVELOPES`, default 500, explicit `mailbox_full`, never silent drop). Signed-plaintext v2 envelopes and `key_bundle`/`key_request` control frames are NEVER persisted — in-memory hold only (`MESSAGE_TTL_MS`, 10 min) — so plaintext and key material never touch storage. Broker notices (ack/expired/dormancy, metadata only) persist until delivered on next connect/poll, then deleted. DO storage otherwise holds registries: pair identities + hashed invites; room metadata, members, hashed invites; sequence counters; registry room ids, members (lineage + lastActivity), notices. Retention honesty everywhere: ciphertext + metadata up to 7d on Cloudflare.
 2. Broker routes on envelope metadata only and never logs payload. Payload is hashed to verify the sender signature and shape-checked (v3 ciphertext object); the broker never decrypts and holds no private keys.
 3. The pair is exactly two identities with unique ids and handles. Rooms cap membership (`ROOM_MAX_MEMBERS`) and total live rooms (`MAX_ROOMS`) with ids/handles/keys unique per room. Registration/join requires a single-use invite code plus proof of key possession; encryption keys register signed by the identity key; a non-empty static `ALLOWLIST_JSON` disables `/pair/*` entirely. When `BOOTSTRAP_TOKEN` is set, pair-create requires it; room-create requires it OR network membership (identity registered by a prior pair/room create/join, signed create). Public endpoint is opaque: no hosted instructions, generic 404 root/llms, generic health.
 4. Unknown handle / non-member / bad signature / replay / rate limit / downgrade return explicit `error`s; never a silent drop. An E2E-required scope never accepts plaintext and never downgrades (keyless joiners rejected).
@@ -123,7 +129,8 @@ is an accepted residual.
     `client/e2e.mjs`; hex wins disagreement). Once per identity key;
     re-ceremony only on key change. Broker cannot waive it. Autonomous/
     sponsored-agent ceremony is backlog, not built.
-11. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
+11. **Dormancy evicts only on member silence.** Registry `lastActivity` updates on authenticated connect/poll/send/ack/heartbeat (DO→registry reports throttled ~60s, scaled with warn threshold). At `DORMANCY_WARN_MS` (5d) the inviter gets a durable `dormancy_warning` notice; at `DORMANCY_EVICT_MS` (7d) the registry alarm auto-deregisters via the admin-remove scope cleanup (close 4415, fresh invite required). Inviter extends once per episode (`POST /network/extend`, signed `network:extend:<inviter>:<target>:<ts>`, +one evict window); member activity resets clock + episode. Message expiry alone never evicts (anti-griefing). Members predating dormancy get a fresh clock at first load.
+12. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
    requires `BOOTSTRAP_TOKEN` as the admin credential and fails closed when
    unset (unlike bootstrap create checks). Removal deletes registry
    membership + lineage, clears the pair if a target is in it, removes the
@@ -138,7 +145,7 @@ is an accepted residual.
 |---|---|
 | `npm ci` / `npm install` | Install deps (`ws`, `wrangler`, `typescript`, workers-types) |
 | `npm run typecheck` | `tsc --noEmit`, `src/` only; must be clean |
-| `npm test` | Runs nine suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), `test/version-compat.mjs` (:8793), `test/admin-deregister.mjs` (:8794), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
+| `npm test` | Runs ten suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), `test/version-compat.mjs` (:8793), `test/admin-deregister.mjs` (:8794), `test/durability.mjs` (:8795, mailbox restart/cap/durable notices + dormancy warn/extend/evict with short TTL overrides), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
 | `npm run dev` | `wrangler dev --local` on :8787; pair locally with `pair-create`/`pair-join --broker http://127.0.0.1:8787` (or a static `ALLOWLIST_JSON` in `.dev.vars`) |
 | `npm run deploy` | `wrangler deploy` to the logged-in Cloudflare account (**[HUMAN]** auth required) |
 | `node client/cli.mjs fingerprint --key <f>` | Prints canonical colon-hex fingerprint + words+digits safety code for the human ceremony |
@@ -153,6 +160,7 @@ is an accepted residual.
 | `node client/cli.mjs enckey-register\|enckey-rotate --broker <url> --key <f> [--room <id>]` | Register/rotate encryption key (persists key file; fingerprint changes on rotate — peers re-confirm) |
 | `node client/cli.mjs trust --broker <url> --key <f> [--room <id>] --id <memberId> --fingerprint <fp>` / `pins` | Record out-of-band-verified fingerprint (adopts a pending changed key) / list pins. Pin mismatch is a hard error until trusted |
 | `BOOTSTRAP_TOKEN=<admin> node client/cli.mjs members-remove --broker <url> --id <memberId>` / `members-reset --broker <url>` | Admin-only deregistration / clean slate (token env-only); fresh invite required to rejoin |
+| `node client/cli.mjs network-tree --broker <url> --key <f>` / `network-extend --broker <url> --key <f> --id <memberId>` | Member-visible invite tree (lastSeen + dormancy state) / inviter extends a silent member's eviction deadline once per episode |
 | `node client/cli.mjs room-remove --broker <url> --key <f> --room <id> --id <memberId>` | Creator-only removal (close 4414) |
 | `node client/cli.mjs room-rotate --broker <url> --key <f> --room <id>` | Rotate room sender key to a fresh epoch and distribute |
 | `node client/cli.mjs connect --config <json>` or `--key <f> --url <ws>` or `--broker <url> --room <id> --key <f>` [`--pins <f>`, `--allow-plaintext` dev only] | Runs a connector; type `@handle text` (pair) or `#roomId text` (room) |
@@ -192,7 +200,7 @@ creating the Cloudflare token and GitHub secrets) cannot be done by an agent; st
 - Client auto-acks on receipt, dedupes by `envelope.id` (bounded seen-set) before decrypting, drops inbound messages whose signature does not verify against known peer/member keys (emits `error bad_signature_inbound`), and emits explicit `decrypt_failed` (missing-key frames are cached bounded and retried after the bundle arrives).
 - Sender-key state persists in an E2E state file (0600, chain keys inside — protect like key material): CLI derives `<keyfile>.e2e-state.json`, listener `<state>.e2e-state.json`. Losing it is recoverable by key re-request, but an own-epoch restart can reuse counters; rotate on doubt.
 - Ack means transport receipt, not processing. In rooms the sender gets one ack per recipient; `expired` names whoever never acked.
-- Redeploy or DO eviction drops all held messages and resets rate-limit/replay caches (by design); registries and sequence counters persist.
+- Redeploy/DO eviction: persisted ciphertext mailbox + durable notices + registries + sequence counters survive (reloaded in `blockConcurrencyWhile`); in-memory plaintext/control holds, rate-limit and replay caches reset (seen-ids re-marked for restored mailbox mail; envelope signature window still bounds replay of purged mail). Client inbound freshness: v3 messages accepted up to mailbox TTL + skew, plaintext/control keep 15 min — older listeners drop mail older than 15 min.
 - Typecheck does not cover `.mjs` files; the five test suites are the only runtime checks and do not cover size cap, 4409, `from_mismatch`, `ack_mismatch`, `heartbeat`, static-mode `/pair/*` 409, room-full cap, connection-limit trip, or registry persistence across a DO restart.
 - A non-empty `ALLOWLIST_JSON` (static strict mode) silently takes precedence over registered pairs and disables `/pair/*`. Leave it `[]` for self-service. Rooms are unaffected by the static allowlist.
 - First-come registration: without `BOOTSTRAP_TOKEN`, whoever calls `pair-create`/`room-create` first on an empty broker holds the invite. Joiners MUST confirm fingerprints out of band; the broker cannot vouch for identity.

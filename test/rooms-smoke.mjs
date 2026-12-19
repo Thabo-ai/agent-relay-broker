@@ -86,7 +86,8 @@ try {
 
   broker = await startBroker(root, PORT, ["--persist-to", persistDir,
     "--var", "ALLOWLIST_JSON:[]", "--var", "PAIR_ID:rooms-smoke",
-    "--var", `MESSAGE_TTL_MS:${TTL_MS}`, "--var", "DEBUG_STATE:1",
+    "--var", `MESSAGE_TTL_MS:${TTL_MS}`, "--var", `MAILBOX_TTL_MS:${TTL_MS}`, // v3 expiry alarm exercises the mailbox TTL
+    "--var", "DEBUG_STATE:1",
     "--var", `BOOTSTRAP_TOKEN:${BOOTSTRAP}`,
     "--var", "RATE_LIMIT_PER_IDENTITY_PER_MIN:8",
     "--var", "INVITE_FAIL_LIMIT_PER_MIN:3",

@@ -42,7 +42,7 @@ refuses audience/scope-mismatched challenges. Wire details:
 | Component | File | Responsibility |
 |---|---|---|
 | Worker front door | `src/worker.ts` (`export default`) | HTTP routing to the pair DO or the per-room DO. Reads bodies with a hard cap (`readBodyCapped`, 413) and re-buffers them (`bufferedRequest`); runs the bootstrap check and per-IP create throttle before any DO work; peeks at the `/rooms/create` body to pick the room instance and reserve/release a registry slot; serves the static landing page and `/robots.txt`. |
-| `BrokerBase` | `src/worker.ts` | Session restore, challenge issue (audience + scope bound), unauthenticated-socket cap and sweep, auth + (id, IP) throttling, frame parsing/size cap, signed-envelope and signed-ack verification, persisted E2E-required flag, replay cache, rate windows, persisted `seq`, DO alarm expiry, held notices. |
+| `BrokerBase` | `src/worker.ts` | Session restore, challenge issue (audience + scope bound), unauthenticated-socket cap and sweep, auth + (id, IP) throttling, frame parsing/size cap, signed-envelope and signed-ack verification, persisted E2E-required flag, replay cache, rate windows, persisted `seq`, ciphertext mailbox + durable notices, dormancy activity reporting, DO alarm expiry. |
 | `PairBroker` DO | `src/worker.ts` | Pair registry + invite, two-identity guardrail, peer routing, single-recipient ack/purge. |
 | `RoomBroker` DO | `src/worker.ts` | Room registry (meta/members/invites), join/invite/leave/creator-remove, invite cap + mint rate limit, idle-room TTL dissolution, fan-out, per-member ack tracking, presence broadcasts. |
 | Reference client | `client/client.mjs` | `generateIdentity` (Ed25519 identity + X25519 encryption keypair), signed-envelope build/verify (v2 plaintext, v3 ciphertext), `pair*`/`room*`/enckey HTTP helpers, `RelayClient` (connect, audience/scope-checked auth, pin checks, sign, verify, dedupe, signed auto-ack, freshness window, reconnect; pair and room modes; handles signed `key_bundle`/`key_request` control frames internally, never as chat). Node, depends on `ws`. |
@@ -50,7 +50,7 @@ refuses audience/scope-mismatched challenges. Wire details:
 | E2E crypto | `client/e2e.mjs` | HPKE (RFC 9180 base mode) + room sender-key chains from Node primitives; no new dependency. See "E2E design" below. |
 | Landing page | `src/landing.ts` | `renderLandingMarkdown` / `landingResponse`. Pure functions, no state. |
 | Reference CLI / listener | `client/cli.mjs`, `client/listener.mjs` | `genkey`, `pair-*`, `room-*` (incl. `room-rotate`), `enckey-register`/`enckey-rotate [--room]`, `connect` (with `/rotate`); always-on inbox/outbox listener (pair or `--room`, outbox `/rotate`). |
-| Smoke tests | `test/protocol-smoke.mjs`, `test/pairing-smoke.mjs`, `test/rooms-smoke.mjs`, `test/e2e-smoke.mjs` | Spawn `wrangler dev`, drive real clients, assert protocol/rooms/hardening/E2E behavior (ports 8787–8790). |
+| Smoke tests | `test/*.mjs` (ten suites) | Spawn `wrangler dev`, drive real clients, assert protocol/rooms/hardening/E2E/http/listener/version/admin/durability-dormancy behavior (ports 8787–8795). |
 | Adversary test | `test/client-adversary.mjs`, `test/fakebroker.mjs` | No wrangler: the real client against a scriptable hostile in-process broker (wrong audience/scope, forged acks/enckey updates/members, replay, downgrade, malformed frames, pin mismatch) plus unit checks of the file/pin helpers. |
 
 One deployment = one pair + rooms up to the `MAX_ROOMS` cap (default 100
@@ -65,9 +65,12 @@ only; the room `name` is not exposed).
   serialized via `serializeAttachment` so live sockets survive hibernation;
   restored from `ctx.getWebSockets()` in the constructor. Hibernation API
   with `server.accept()` fallback; raw `ping` auto-answered when supported.
-- Pending messages are **never** restored after eviction. Eviction/restart
-  = clean slate for held messages, replay cache, rate windows, and held
-  notices. Do not persist them.
+- Persisted mailbox mail **is** restored after eviction/restart: v3
+  ciphertext `message` envelopes (`mb:<id>` records with the unacked
+  recipient set) and durable broker notices (`notice:<id>:<uuid>`) reload
+  in `blockConcurrencyWhile`; seen-ids are re-marked for restored mail.
+  Plaintext v2 + control-frame holds, replay cache, and rate windows are
+  memory-only and reset. Never persist plaintext or key bundles.
 - DO storage (SQLite-backed classes, required on Workers Free) holds only:
   - PairBroker: `identities` (two registered
     `{id,handle,publicKey,encryptionPublicKey?,enckeyTs?,enckeySig?}`), `invite`
@@ -80,18 +83,32 @@ only; the room `name` is not exposed).
     `meta`/`members`/`invites`/`lastActive` (room dissolved, id reusable,
     registry slot freed, sockets closed 4412); `seq` is kept so ordering
     never resets.
-  - RegistryBroker: live-room registry for the `MAX_ROOMS` cap. `reserve`
+  - RegistryBroker: live-room registry for the `MAX_ROOMS` cap (`reserve`
     returns `{reserved, exists}`: only the call that took a fresh slot may
     release it after a failed create, and only if the room still does not
-    exist (concurrent creates cannot leak or double-free slots).
-  Loaded in the constructor via `blockConcurrencyWhile`. Never message
-  content — and in E2E scopes the broker never sees plaintext or key-bundle
-  content at all (bundles are HPKE-sealed control frames it only relays).
-- Expiry: `scheduleAlarm` sets a DO alarm at the earliest pending expiry
-  (and auth-timeout sweep, and for rooms the idle deadline); `alarm()`
-  purges expired pending, sweeps stale unauthenticated sockets, runs the
-  room idle-dissolve hook, sends/held `expired` notices, and reschedules. `expirePending()` also runs on inbound traffic as a fallback
-  for runtimes without alarms.
+    exist), network members (`members`: handle, public key, `joinedAt`,
+    `invitedBy`, `lastActivity`, dormancy episode flags), and durable
+    dormancy notices (`notices`). Its alarm runs warn/evict deadlines;
+    eviction reuses the admin-remove scope cleanup (`cleanScopes`).
+  - Pair/Room mailbox: `mb:<envelopeId>` -> `{envelope, recipients,
+    expiresAt}` for v3 messages only; `notice:<identity>:<uuid>` durable
+    ack/expired notices. Ack rewrites/deletes the record (purge-on-ack =
+    deleted from storage); expiry deletes it and queues the notice.
+  Loaded in the constructor via `blockConcurrencyWhile`. Never plaintext
+  or key-bundle content — in E2E scopes the broker never sees either
+  (bundles are HPKE-sealed control frames it only relays, in memory).
+- Expiry: `scheduleAlarm` sets a DO alarm at the earliest pending/notice
+  expiry (and auth-timeout sweep, and for rooms the idle deadline);
+  `alarm()` purges expired pending (deleting mailbox records), queues
+  durable `expired` notices, prunes notices, sweeps stale unauthenticated
+  sockets, runs the room idle-dissolve hook, and reschedules.
+  `expirePending()` also runs on inbound traffic as a fallback for
+  runtimes without alarms. The registry DO alarm separately runs dormancy
+  warn/evict deadlines.
+- Dormancy activity: pair/room DOs report authenticated connect/poll/
+  send/ack/heartbeat to the registry (`/members/activity`), throttled per
+  identity (~60 s, scaled with `DORMANCY_WARN_MS`) to bound write
+  amplification; registry notices are taken on connect/poll in any scope.
 - Signature verification hashes the canonical-JSON payload; routing never
   branches on payload content. `seq` is assigned after signature, replay,
   and rate checks pass, then persisted before fan-out. In an E2E-required
@@ -123,7 +140,11 @@ only; the room `name` is not exposed).
 | `PAIR_INVITE_TTL_MS` | `900000` | Pair invite lifetime. |
 | `ROOM_INVITE_TTL_MS` | `900000` | Room invite lifetime. |
 | `ROOM_MAX_MEMBERS` | `16` | Room member cap. |
-| `MESSAGE_TTL_MS` | `600000` | Hold time for unacked messages. |
+| `MESSAGE_TTL_MS` | `600000` | In-memory hold for plaintext v2 + control frames (never persisted). |
+| `MAILBOX_TTL_MS` | `604800000` | Persisted ciphertext mailbox lifetime (7d); purge-on-ack deletes sooner. |
+| `MAILBOX_MAX_ENVELOPES` | `500` | Per-scope stored-envelope cap; beyond it explicit `mailbox_full`. |
+| `DORMANCY_WARN_MS` | `432000000` | Member silence before inviter warning (5d). |
+| `DORMANCY_EVICT_MS` | `604800000` | Member silence before auto-deregistration (7d); inviter extend adds one window. |
 | `MAX_MESSAGE_BYTES` | `262144` | Per-frame cap (lowered from 1 MiB: fan-out amplification). |
 | `RATE_LIMIT_PER_IDENTITY_PER_MIN` | `120` | Accepted messages per identity per scope per minute. |
 | `RATE_LIMIT_PER_SCOPE_PER_MIN` | `600` | Accepted messages per pair/room per minute. |
@@ -215,7 +236,9 @@ Renaming a class or binding requires a new migration.
 
 ## Invariants (shared with `AGENTS.md`)
 
-1. No message content persisted anywhere. Memory only, purge on ack/TTL.
+1. Only v3 ciphertext message envelopes persist (mailbox, ack-or-expire,
+   capped); plaintext and key bundles never persist. See `AGENTS.md`
+   invariant 1 for the full retention statement.
 2. Routing on metadata only; payload hashed solely for signature verification, never logged.
 3. Pair = exactly two identities; rooms capped with per-room unique id/handle/key. Invite + proof of key possession to register/join; bootstrap token gates creation when set.
 4. Unknown handle / non-member / bad signature / replay / rate limit => explicit `error`, never a silent drop. Acks are verifiable; the broker cannot forge delivery receipts or encryption keys.
@@ -238,8 +261,10 @@ metering, seq-write batching.
 ## Cost model (Cloudflare free tier)
 
 Hibernated idle sockets are unbilled; incoming WS messages bill 20:1
-against the DO request quota. Each accepted message costs one small DO
-storage write (sequence counter) plus fan-out sends in rooms. Human-paced
+against the DO request quota. Each accepted message costs small DO storage
+writes (sequence counter; mailbox record for v3, rewritten per room ack,
+deleted on purge) plus fan-out sends in rooms; dormancy activity reports
+are throttled to ~1 registry write/min/member. Human-paced
 agent chat is far under limits; rate caps bound loop damage. Exceeding free
 limits fails requests; it does not bill.
 

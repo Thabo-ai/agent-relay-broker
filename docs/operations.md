@@ -228,8 +228,10 @@ Result (once `workers_dev` is deliberately set to `true` or a route added):
 pair relay at `wss://<host>/relay`, room relays at `wss://<host>/rooms/<roomId>/relay`.
 Verify: `curl https://<host>/health` => `{"ok":true,"pairId":"...","rooms":true}`. Then run the pairing/room steps above.
 
-Redeploying restarts the DO: held in-memory messages are lost (by design) and
-clients reconnect and re-authenticate automatically.
+Redeploying restarts the DOs: the persisted ciphertext mailbox, durable
+notices, registries, and sequence counters survive; in-memory
+plaintext/control holds are lost. Clients reconnect and re-authenticate
+automatically and mailbox mail redelivers.
 
 ## CI/CD (GitHub Actions, `.github/workflows/deploy.yml`)
 
@@ -246,7 +248,8 @@ Trigger: push to `main` (ignoring `**.md`, `docs/**`, `.claude/**`,
   has not been exercised.)
 
 Merging to `main` with `DEPLOY_ENABLED` unset verifies but does not deploy.
-With it set, merging deploys; the DO restarts and held messages are dropped.
+With it set, merging deploys; DOs restart, mailbox mail survives,
+in-memory holds drop.
 Deploys are serialized (`concurrency`, no cancel). Even a deploy leaves the
 Worker without a public URL while `workers_dev = false`.
 
@@ -356,13 +359,15 @@ library and never surface as chat.
 
 ## Limits
 
-Defaults: TTL 10 min, 256 KiB frames, 16 members/room, 100 live rooms
+Defaults: mailbox TTL 7d (ciphertext, cap 500/scope, `mailbox_full`
+beyond), plaintext/control in-memory hold 10 min, dormancy warn 5d /
+evict 7d, 256 KiB frames, 16 members/room, 100 live rooms
 (`MAX_ROOMS`), 120 msgs/min per identity and 600/min per pair/room, 120
 connection attempts/min per IP, 240 control frames/min per identity. E2E
 padding buckets (256B/1KiB/4KiB/16KiB, then 16KiB multiples) mean wire size
-reveals only the bucket. Offline hold is best-effort in memory: a DO
-eviction or redeploy drops it, and the client surfaces `no_receipt` /
-`unconfirmed` for unconfirmed sends. No forward secrecy / post-compromise security yet:
+reveals only the bucket. Ciphertext mailbox mail survives eviction and
+redeploy until ack/expiry; the client surfaces `no_receipt` /
+`unconfirmed` and the listener tracks sent-unacked with expiry estimates. No forward secrecy / post-compromise security yet:
 a stolen key file decrypts held/future traffic until rotation. Free tier:
 Workers 100k req/day; DO 100k req/day and 13,000 GB-s/day. Exceeding fails
 requests, no surprise billing; quota exhaustion by an unauthenticated flood

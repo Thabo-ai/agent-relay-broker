@@ -426,12 +426,27 @@ export function roomSetInvitePolicy(base, identity, roomId, invitePolicy) {
   });
 }
 
-/** Whole invite tree (members only, signed). */
+/** Whole invite tree (members only, signed; includes lastSeen + dormancy state). */
 export function networkTree(base, identity) {
   const timestamp = Date.now();
   return apiCall(base, "/network/tree", {
     id: identity.id, publicKey: identity.publicKey, timestamp,
     signature: signWithIdentity(identity, `network:tree:${identity.id}:${timestamp}`),
+  });
+}
+
+/**
+ * Sponsor dormancy extension: the recorded inviter extends a silent member's
+ * eviction deadline once per dormancy episode (+one evict window, default
+ * 7d). Signed `network:extend:<inviter>:<target>:<ts>`. A second extension
+ * in the same episode is refused extend_already_used; the member's own
+ * activity resets the episode.
+ */
+export function networkExtend(base, identity, targetId) {
+  const timestamp = Date.now();
+  return apiCall(base, "/network/extend", {
+    id: identity.id, targetId, timestamp,
+    signature: signWithIdentity(identity, `network:extend:${identity.id}:${targetId}:${timestamp}`),
   });
 }
 
@@ -549,7 +564,12 @@ export class RelayClient extends EventEmitter {
    *   pinStoreFile  pin store (0600); omitted = in-memory pins for this process only
    *   trusted       {memberId: fingerprint} pre-trusted fingerprints (what `trust` stores)
    *   allowPlaintext  DEV ONLY: permit signed plaintext v2 in scopes never seen E2E-required
-   *   freshnessMs   inbound timestamp window (default 15 min = hold TTL + skew)
+   *   freshnessMs   inbound timestamp window for v3 mailbox messages
+   *                 (default mailbox TTL 7d + 1h skew; plaintext/control
+   *                 frames keep a 15 min window — they are never persisted)
+   *   heartbeatMs   authenticated heartbeat envelope cadence (default 1h;
+   *                 counts as dormancy activity so a healthy always-on
+   *                 listener is never evicted for silence; 0 disables)
    */
   constructor({
     url, identity, roomId = null, autoReconnect = true, pingMs = 25000,
@@ -558,9 +578,13 @@ export class RelayClient extends EventEmitter {
     pinStore = null,
     trusted = {},
     allowPlaintext = false,
-    freshnessMs = 15 * 60 * 1000,
+    freshnessMs = 7 * 24 * 3600 * 1000 + 3600 * 1000,
     receiptTimeoutMs = 15_000,
-    confirmTimeoutMs = 10 * 60 * 1000 + 30_000,
+    // Sent-unacked tracking horizon: mailbox TTL (7d) + buffer. The broker's
+    // expired notice normally clears outstanding first; unconfirmed means
+    // neither ack nor expiry notice arrived inside the whole mailbox window.
+    confirmTimeoutMs = 7 * 24 * 3600 * 1000 + 2 * 3600 * 1000,
+    heartbeatMs = 3600 * 1000,
     senderKeyMaxCounter = 10000,
     senderKeyMaxAgeMs = 7 * 24 * 3600 * 1000,
     skippedKeyCap = 256,
@@ -581,6 +605,8 @@ export class RelayClient extends EventEmitter {
     this.pingMs = pingMs;
     this.allowPlaintext = allowPlaintext === true;
     this.freshnessMs = freshnessMs;
+    this.heartbeatMs = heartbeatMs;
+    this.lastHeartbeatAt = 0;
     this.receiptTimeoutMs = receiptTimeoutMs;
     this.confirmTimeoutMs = confirmTimeoutMs;
     this.wsHeaders = wsHeaders;
@@ -1051,7 +1077,16 @@ export class RelayClient extends EventEmitter {
         if (this.ws?.readyState === WebSocket.OPEN) this.ws.send("ping");
       }, this.pingMs);
     }
-    this.checkTimer = setInterval(() => this.#checkOutstanding(), 5000);
+    this.checkTimer = setInterval(() => {
+      this.#checkOutstanding();
+      // Authenticated heartbeat envelope (raw ping/pong is auto-responded by
+      // the broker without waking it, so it cannot count as activity).
+      if (this.heartbeatMs > 0 && this.transport === "ws" && this.ws?.readyState === WebSocket.OPEN &&
+          Date.now() - this.lastHeartbeatAt >= this.heartbeatMs) {
+        this.lastHeartbeatAt = Date.now();
+        this.#sendBestEffort(envelope(this.identity.id, "broker", "heartbeat", { event: "ping" }));
+      }
+    }, 5000);
     this.checkTimer.unref?.();
   }
 
@@ -1085,7 +1120,8 @@ export class RelayClient extends EventEmitter {
             { clientVersion: this.clientVersion });
           if (res.seq !== undefined) {
             this.#handleFrame(JSON.stringify(envelope("broker", this.identity.id, "receipt",
-              { event: "accepted", forId: envlp.id, seq: res.seq, ...(res.duplicate ? { duplicate: true } : {}) })));
+              { event: "accepted", forId: envlp.id, seq: res.seq, ...(res.duplicate ? { duplicate: true } : {}),
+                ...(res.expiresAt ? { expiresAt: res.expiresAt, persisted: res.persisted === true } : {}) })));
           }
         } catch (err) {
           if (err.code === "upgrade_required") this.#onUpgradeRequired(err);
@@ -1243,8 +1279,19 @@ export class RelayClient extends EventEmitter {
     if (envlp.type === "ack") return this.#onAck(envlp, payload);
     if (envlp.type === "receipt") {
       const o = typeof payload.forId === "string" ? this.outstanding.get(payload.forId) : null;
-      if (o) o.receipt = true;
+      if (o) {
+        o.receipt = true;
+        // Local annotation for sent-unacked tracking (listener state file):
+        // who still owes an ack, plus broker expiresAt/persisted in payload.
+        payload.expectedAcks = [...o.expected];
+      }
       this.emit("receipt", envlp);
+      return;
+    }
+    if (envlp.type === "notice") {
+      // Durable broker notice (dormancy_warning / dormancy_evicted): metadata
+      // only, delivered on connect/poll, deleted broker-side after delivery.
+      this.emit("notice", envlp);
       return;
     }
     if (envlp.type === "expired") {
@@ -1338,6 +1385,7 @@ export class RelayClient extends EventEmitter {
       publicKey: this.identity.publicKey, encryptionPublicKey: this.identity.encryptionPublicKey,
     });
     this.backoffMs = 1000;
+    this.lastHeartbeatAt = Date.now(); // connect itself is dormancy activity
     this.#startPing();
     this._readyResolve?.(payload);
     this.emit("authenticated", { ...payload, e2eReady: this.e2eReady });
@@ -1445,7 +1493,13 @@ export class RelayClient extends EventEmitter {
     }
     this.#remember(envlp.id);
     const age = Math.abs(Date.now() - Date.parse(envlp.timestamp));
-    if (!Number.isFinite(age) || age > this.freshnessMs) {
+    // v3 messages may legitimately arrive up to the mailbox TTL after being
+    // sent; plaintext/control frames are only held in memory briefly, so an
+    // old one is a replay and keeps the tight window.
+    const freshnessLimit = envlp.type === "message" && envlp.v === 3
+      ? this.freshnessMs
+      : Math.min(this.freshnessMs, 15 * 60 * 1000);
+    if (!Number.isFinite(age) || age > freshnessLimit) {
       this.#emitError("stale_inbound", `inbound ${envlp.type} from ${envlp.from} is outside the freshness window; dropped`, envlp.id);
       return;
     }

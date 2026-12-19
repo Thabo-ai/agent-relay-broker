@@ -2,7 +2,7 @@
   "dependencies": {
     "ws": "^8.18.0"
   },
-  "description": "Agent relay broker on Cloudflare Workers + Durable Objects: pair relay and headless rooms, signed envelopes, client-side E2E encryption when all members register encryption keys (no message persistence).",
+  "description": "Agent relay broker on Cloudflare Workers + Durable Objects: pair relay and headless rooms, signed envelopes, client-side E2E encryption when all members register encryption keys (persisted ciphertext mailbox, plaintext never stored), dormancy lifecycle.",
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241127.0",
     "typescript": "^5.7.2",
@@ -14,7 +14,7 @@
     "client": "node client/cli.mjs",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --local",
-    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/http-transport.mjs && node test/client-adversary.mjs && node test/listener-smoke.mjs && node test/version-compat.mjs && node test/admin-deregister.mjs",
+    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/http-transport.mjs && node test/client-adversary.mjs && node test/listener-smoke.mjs && node test/version-compat.mjs && node test/admin-deregister.mjs && node test/durability.mjs",
     "smoke": "node test/protocol-smoke.mjs",
     "typecheck": "tsc --noEmit",
     "smoke:rooms": "node test/rooms-smoke.mjs",
@@ -22,7 +22,8 @@
     "smoke:adversary": "node test/client-adversary.mjs",
     "smoke:listener": "node test/listener-smoke.mjs",
     "smoke:version": "node test/version-compat.mjs",
-    "smoke:admin": "node test/admin-deregister.mjs"
+    "smoke:admin": "node test/admin-deregister.mjs",
+    "smoke:durability": "node test/durability.mjs"
   },
   "type": "module",
   "version": "0.1.0"

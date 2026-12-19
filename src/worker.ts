@@ -15,9 +15,18 @@
 // neither class's membership guardrail is weakened by the other.
 //
 // Hard rules implemented here:
-// - No message content persisted. DO storage holds only registries
-//   (identities/members, hashed invites, room metadata, sequence counter).
-//   In-flight envelopes live in memory only, purged on ack or TTL.
+// - Persisted mailbox (Miles-approved, sprint 7): v3 CIPHERTEXT message
+//   envelopes persist in DO storage until every recipient acks (purge =
+//   deleted from storage) or MAILBOX_TTL_MS expires (default 7 days), capped
+//   per scope (MAILBOX_MAX_ENVELOPES, explicit mailbox_full, never a silent
+//   drop). Signed-plaintext v2 envelopes and key_bundle/key_request control
+//   frames are NEVER persisted: in-memory hold only (MESSAGE_TTL_MS), so
+//   plaintext and key material never touch storage. Broker notices
+//   (ack/expired/dormancy, metadata only) persist until delivered or expiry.
+// - Dormancy: the registry tracks lastActivity per network member
+//   (authenticated connect/poll/send/ack/heartbeat); silence warns the
+//   inviter at DORMANCY_WARN_MS (default 5d) and auto-deregisters at
+//   DORMANCY_EVICT_MS (default 7d) unless the inviter extends once.
 // - The broker routes on envelope metadata only. Payload is hashed solely
 //   to verify the sender's signature; it is never logged or branched on.
 // - Unknown handle / non-member -> explicit error, never a silent drop.
@@ -30,6 +39,14 @@ export interface Env {
   PAIR_ID?: string;
   ALLOWLIST_JSON?: string;
   MESSAGE_TTL_MS?: string;
+  /** Persisted v3 ciphertext mailbox lifetime (default 7 days). */
+  MAILBOX_TTL_MS?: string;
+  /** Per-scope cap on stored ciphertext envelopes (default 500); mailbox_full beyond it. */
+  MAILBOX_MAX_ENVELOPES?: string;
+  /** Member silence before the inviter is warned (default 5 days). */
+  DORMANCY_WARN_MS?: string;
+  /** Member silence before automatic deregistration (default 7 days). */
+  DORMANCY_EVICT_MS?: string;
   MAX_MESSAGE_BYTES?: string;
   PAIR_INVITE_TTL_MS?: string;
   ROOM_INVITE_TTL_MS?: string;
@@ -126,6 +143,16 @@ interface SeenEntry {
 
 interface HeldNotice {
   envelope: Envelope;
+  expiresAt: number;
+  /** DO storage key when persisted (durable notice); absent = memory only. */
+  key?: string;
+}
+
+/** Persisted ciphertext mailbox record (v3 message envelopes only). */
+interface MailboxRecord {
+  envelope: Envelope;
+  /** Recipients who have not acked yet (pair: the one recipient). */
+  recipients: string[];
   expiresAt: number;
 }
 
@@ -566,7 +593,7 @@ function publicIdentity(i: IdentityConfig): { id: string; handle: string; public
 // alarms and held notices. Membership rules stay in each subclass.
 
 type RouteResult =
-  | { ok: true; seq?: number; duplicate?: boolean; acked?: boolean }
+  | { ok: true; seq?: number; duplicate?: boolean; acked?: boolean; expiresAt?: number; persisted?: boolean }
   | { ok: false; code: string; message: string };
 const routeErr = (code: string, message: string): RouteResult => ({ ok: false, code, message });
 
@@ -582,6 +609,8 @@ abstract class BrokerBase implements DurableObject {
   protected authFails = new WindowCounter();
   protected inviteFails = new WindowCounter();
   protected seq = 0;
+  /** Last dormancy-activity report per identity (throttle; memory only). */
+  protected lastActivityReport = new Map<string, number>();
   /** Persisted once the scope has been observed E2E-ready; from then on it never accepts plaintext, even if membership data changed. */
   protected e2eFlag = false;
 
@@ -592,9 +621,13 @@ abstract class BrokerBase implements DurableObject {
       this.seq = (await this.ctx.storage.get<number>("seq")) ?? 0;
       this.e2eFlag = (await this.ctx.storage.get<boolean>("e2eRequired")) === true;
       await this.loadRegistry();
+      // Durable mailbox + notices survive eviction/restart: reload pending
+      // ciphertext envelopes and undelivered broker notices from storage.
+      await this.loadNotices();
+      const nextExpiry = this.restoreMailbox(await this.loadMailboxRecords());
+      if (nextExpiry !== null) this.scheduleAlarm(nextExpiry);
     });
-    // Restore live sockets after hibernation/eviction. In-flight envelopes are
-    // intentionally NOT restored: in-memory only means a restart is a clean slate.
+    // Restore live sockets after hibernation/eviction.
     try {
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as Session | undefined;
@@ -611,11 +644,13 @@ abstract class BrokerBase implements DurableObject {
   }
 
   protected abstract loadRegistry(): Promise<void>;
+  /** Rebuild in-memory pending from persisted mailbox records. Returns earliest expiry or null. */
+  protected abstract restoreMailbox(records: MailboxRecord[]): number | null;
   abstract fetch(request: Request): Promise<Response>;
   protected abstract handleMessage(ws: WebSocket, data: unknown): Promise<void>;
   protected abstract handleClose(ws: WebSocket): void;
   /** Purge TTL-expired pending messages, notifying senders. Returns next expiry (ms epoch) or null. */
-  protected abstract expirePending(): number | null;
+  protected abstract expirePending(): Promise<number | null>;
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     await this.handleMessage(ws, message);
@@ -631,7 +666,7 @@ abstract class BrokerBase implements DurableObject {
 
   /** DO alarm: expiry notices fire even with no traffic; stale unauthenticated sockets are swept; subclasses add their own deadlines. */
   async alarm(): Promise<void> {
-    const next = this.expirePending();
+    const next = await this.expirePending();
     this.pruneSeen();
     const nextUnauth = this.sweepUnauth();
     const extra = await this.onAlarm();
@@ -685,8 +720,89 @@ abstract class BrokerBase implements DurableObject {
     return next;
   }
 
+  /** In-memory hold for plaintext v2 + control frames (never persisted). */
   protected ttlMs(): number {
     return envInt(this.env, "MESSAGE_TTL_MS", 600_000);
+  }
+
+  /** Persisted ciphertext mailbox lifetime (v3 messages only). */
+  protected mailboxTtlMs(): number {
+    return envInt(this.env, "MAILBOX_TTL_MS", 7 * 24 * 3_600_000);
+  }
+
+  protected mailboxMax(): number {
+    return envInt(this.env, "MAILBOX_MAX_ENVELOPES", 500);
+  }
+
+  /** Only v3 ciphertext message envelopes persist. Plaintext v2 and
+   * key_bundle/key_request control frames stay in memory, always. */
+  protected isPersistable(envlp: Envelope): boolean {
+    return envlp.type === "message" && envlp.v === 3;
+  }
+
+  protected holdTtlMs(envlp: Envelope): number {
+    return this.isPersistable(envlp) ? this.mailboxTtlMs() : this.ttlMs();
+  }
+
+  protected async persistMailbox(id: string, record: MailboxRecord): Promise<void> {
+    await this.ctx.storage.put(`mb:${id}`, record);
+  }
+
+  protected async deleteMailbox(id: string): Promise<void> {
+    await this.ctx.storage.delete(`mb:${id}`);
+  }
+
+  protected async loadMailboxRecords(): Promise<MailboxRecord[]> {
+    const stored = await this.ctx.storage.list<MailboxRecord>({ prefix: "mb:" });
+    return [...stored.values()].filter((r) => r && r.envelope && Array.isArray(r.recipients));
+  }
+
+  /** Wipe every persisted envelope + notice (pair reset / room dissolve / admin). */
+  protected async clearMailboxAndNotices(): Promise<void> {
+    const keys: string[] = [];
+    for (const prefix of ["mb:", "notice:"]) {
+      const stored = await this.ctx.storage.list({ prefix });
+      keys.push(...stored.keys());
+    }
+    if (keys.length > 0) await this.ctx.storage.delete(keys);
+    this.notices.clear();
+  }
+
+  protected noticeCount(): number {
+    let n = 0;
+    for (const arr of this.notices.values()) n += arr.length;
+    return n;
+  }
+
+  // --- Dormancy activity + registry notices ---------------------------------
+  // Authenticated connect/poll/send/ack/heartbeat counts as member activity.
+  // Reports to the registry are throttled (default 60 s; scaled down when
+  // dormancy thresholds are configured short, e.g. in tests) so a chatty
+  // member does not write-amplify the registry DO.
+
+  protected activityThrottleMs(): number {
+    const warn = envInt(this.env, "DORMANCY_WARN_MS", 5 * 24 * 3_600_000);
+    return Math.min(60_000, Math.max(250, Math.floor(warn / 10)));
+  }
+
+  protected async reportActivity(identity: string): Promise<void> {
+    const now = Date.now();
+    if (now - (this.lastActivityReport.get(identity) ?? 0) < this.activityThrottleMs()) return;
+    this.lastActivityReport.set(identity, now);
+    try {
+      await registryPost(this.env, "/members/activity", { id: identity });
+    } catch { /* dormancy bookkeeping must never break relay */ }
+  }
+
+  /** Take durable registry notices (dormancy warn/evict) for an identity. */
+  protected async takeRegistryNotices(identity: string): Promise<Envelope[]> {
+    try {
+      const res = await registryPost(this.env, "/members/notices/take", { id: identity });
+      const data = (await res.json().catch(() => ({}))) as { notices?: Envelope[] };
+      return Array.isArray(data.notices) ? data.notices : [];
+    } catch {
+      return [];
+    }
   }
 
   protected maxBytes(): number {
@@ -755,25 +871,29 @@ abstract class BrokerBase implements DurableObject {
   }
 
   protected httpRouteResponse(result: RouteResult, forId: string): Response {
-    if (!result.ok) return jsonError(result.code === "rate_limited" ? 429 : 403, result.code, result.message);
+    if (!result.ok) return jsonError(result.code === "rate_limited" || result.code === "mailbox_full" ? 429 : 403, result.code, result.message);
     return Response.json({ ok: true, forId, ...(result.seq !== undefined ? { seq: result.seq } : {}),
-      ...(result.duplicate ? { duplicate: true } : {}), ...(result.acked !== undefined ? { acked: result.acked } : {}) });
+      ...(result.duplicate ? { duplicate: true } : {}), ...(result.acked !== undefined ? { acked: result.acked } : {}),
+      ...(result.expiresAt !== undefined ? { expiresAt: new Date(result.expiresAt).toISOString(), persisted: result.persisted === true } : {}) });
   }
 
-  /** Drain held broker notices (ack/expired) for a polling identity. */
-  protected takeNotices(identity: string): Envelope[] {
-    const arr = (this.notices.get(identity) ?? []).filter((n) => n.expiresAt > Date.now());
+  /** Drain held broker notices (ack/expired) for a polling identity; persisted copies are deleted on delivery. */
+  protected async takeNotices(identity: string): Promise<Envelope[]> {
+    const arr = this.notices.get(identity) ?? [];
     this.notices.delete(identity);
-    return arr.map((n) => n.envelope);
+    const live = arr.filter((n) => n.expiresAt > Date.now());
+    const keys = arr.map((n) => n.key).filter((k): k is string => !!k);
+    if (keys.length > 0) await this.ctx.storage.delete(keys);
+    return live.map((n) => n.envelope);
   }
 
   /** Long-poll: re-collect until non-empty or waitMs (capped 25s) elapses. */
-  protected async longPoll<T>(waitMs: unknown, collect: () => T[]): Promise<T[]> {
+  protected async longPoll<T>(waitMs: unknown, collect: () => Promise<T[]> | T[]): Promise<T[]> {
     const wait = Math.min(Math.max(typeof waitMs === "number" && Number.isFinite(waitMs) ? waitMs : 0, 0), 25_000);
     const deadline = Date.now() + wait;
     for (;;) {
-      this.expirePending();
-      const got = collect();
+      await this.expirePending();
+      const got = await collect();
       if (got.length > 0 || Date.now() >= deadline) return got;
       await new Promise((r) => setTimeout(r, Math.min(250, deadline - Date.now())));
     }
@@ -947,10 +1067,10 @@ abstract class BrokerBase implements DurableObject {
     return stillPending && !e.purged ? "duplicate" : "replay";
   }
 
-  protected markSeen(envlp: Envelope): void {
+  protected markSeen(envlp: Envelope, holdExpiresAt?: number): void {
     this.seen.set(envlp.id, {
       from: envlp.from,
-      expiresAt: Date.now() + this.ttlMs() + this.sigWindowMs(),
+      expiresAt: (holdExpiresAt ?? Date.now() + this.holdTtlMs(envlp)) + this.sigWindowMs(),
       purged: false,
     });
   }
@@ -979,27 +1099,71 @@ abstract class BrokerBase implements DurableObject {
         if (current === null || current < Date.now() || expiresAt < current) await this.ctx.storage.setAlarm(expiresAt);
       } catch {
         // Local runtime without alarms: expirePending also runs on traffic.
-        setTimeout(() => { this.expirePending(); }, Math.max(0, expiresAt - Date.now()) + 50);
+        setTimeout(() => { void this.expirePending(); }, Math.max(0, expiresAt - Date.now()) + 50);
       }
     })();
   }
 
-  /** Deliver a broker notice now, or hold it (memory only) for the sender's reconnect. */
-  protected notify(identity: string, envelope: Envelope): void {
+  /**
+   * Deliver a broker notice now, or persist it (metadata only: ack/expired)
+   * until the identity next connects/polls, then delete it. Durable notices
+   * survive DO eviction/restart; undelivered ones expire after the mailbox
+   * TTL. Capped at 50 per identity (oldest dropped from storage too).
+   */
+  protected async notify(identity: string, envelope: Envelope): Promise<void> {
     const ws = this.socketFor(identity);
     if (ws) {
       this.send(ws, envelope);
       return;
     }
+    const notice: HeldNotice = {
+      envelope,
+      expiresAt: Date.now() + this.mailboxTtlMs(),
+      key: `notice:${identity}:${crypto.randomUUID()}`,
+    };
     const arr = (this.notices.get(identity) ?? []).filter((n) => n.expiresAt > Date.now());
-    arr.push({ envelope, expiresAt: Date.now() + this.ttlMs() });
-    this.notices.set(identity, arr.slice(-50));
+    arr.push(notice);
+    const kept = arr.slice(-50);
+    const droppedKeys = arr.slice(0, arr.length - kept.length).map((n) => n.key).filter((k): k is string => !!k);
+    this.notices.set(identity, kept);
+    await this.ctx.storage.put(notice.key as string, { envelope: notice.envelope, expiresAt: notice.expiresAt });
+    if (droppedKeys.length > 0) await this.ctx.storage.delete(droppedKeys);
+    this.scheduleAlarm(notice.expiresAt);
   }
 
-  protected deliverNotices(ws: WebSocket, identity: string): void {
-    const arr = (this.notices.get(identity) ?? []).filter((n) => n.expiresAt > Date.now());
-    this.notices.delete(identity);
-    for (const n of arr) this.send(ws, n.envelope);
+  protected async deliverNotices(ws: WebSocket, identity: string): Promise<void> {
+    for (const envelope of await this.takeNotices(identity)) this.send(ws, envelope);
+  }
+
+  /** Reload persisted notices after eviction/restart. */
+  protected async loadNotices(): Promise<void> {
+    const stored = await this.ctx.storage.list<{ envelope: Envelope; expiresAt: number }>({ prefix: "notice:" });
+    for (const [key, value] of stored) {
+      const identity = key.split(":")[1];
+      if (!identity || !value?.envelope || typeof value.expiresAt !== "number") continue;
+      const arr = this.notices.get(identity) ?? [];
+      arr.push({ envelope: value.envelope, expiresAt: value.expiresAt, key });
+      this.notices.set(identity, arr);
+    }
+  }
+
+  /** Delete expired notices from memory + storage. Returns next notice expiry or null. */
+  protected async pruneNotices(): Promise<number | null> {
+    const now = Date.now();
+    let next: number | null = null;
+    const deadKeys: string[] = [];
+    for (const [identity, arr] of this.notices) {
+      const live = arr.filter((n) => n.expiresAt > now);
+      for (const n of arr) if (n.expiresAt <= now && n.key) deadKeys.push(n.key);
+      if (live.length > 0) {
+        this.notices.set(identity, live);
+        for (const n of live) if (next === null || n.expiresAt < next) next = n.expiresAt;
+      } else {
+        this.notices.delete(identity);
+      }
+    }
+    if (deadKeys.length > 0) await this.ctx.storage.delete(deadKeys);
+    return next;
   }
 
   /** Control-frame (key_bundle/key_request) rate gate, separate from chat rate. */
@@ -1010,8 +1174,9 @@ abstract class BrokerBase implements DurableObject {
     return true;
   }
 
-  protected sendReceipt(ws: WebSocket, sender: string, forId: string, seq: number, duplicate = false): void {
-    this.send(ws, makeEnvelope("broker", sender, "receipt", { event: "accepted", forId, seq, ...(duplicate ? { duplicate: true } : {}) }));
+  protected sendReceipt(ws: WebSocket, sender: string, forId: string, seq: number, duplicate = false, expiresAt?: number, persisted?: boolean): void {
+    this.send(ws, makeEnvelope("broker", sender, "receipt", { event: "accepted", forId, seq, ...(duplicate ? { duplicate: true } : {}),
+      ...(expiresAt !== undefined ? { expiresAt: new Date(expiresAt).toISOString(), persisted: persisted === true } : {}) }));
   }
 }
 
@@ -1076,6 +1241,8 @@ interface PairPending {
   recipient: string;
   expiresAt: number;
   delivered: boolean;
+  /** True when the envelope is a v3 ciphertext message persisted in the mailbox. */
+  persisted: boolean;
 }
 
 export class PairBroker extends BrokerBase {
@@ -1094,6 +1261,20 @@ export class PairBroker extends BrokerBase {
       await this.persistInvites();
       await this.ctx.storage.delete("invite");
     }
+  }
+
+  protected restoreMailbox(records: MailboxRecord[]): number | null {
+    let next: number | null = null;
+    for (const r of records) {
+      if (r.recipients.length === 0) continue;
+      this.pending.set(r.envelope.id, {
+        envelope: r.envelope, recipient: r.recipients[0], expiresAt: r.expiresAt,
+        delivered: false, persisted: true,
+      });
+      this.markSeen(r.envelope, r.expiresAt);
+      if (next === null || r.expiresAt < next) next = r.expiresAt;
+    }
+    return next;
   }
 
   private liveInvites(): PairInvite[] {
@@ -1129,14 +1310,15 @@ export class PairBroker extends BrokerBase {
     return "empty";
   }
 
-  protected expirePending(): number | null {
+  protected async expirePending(): Promise<number | null> {
     const now = Date.now();
     let next: number | null = null;
-    for (const [id, p] of this.pending) {
+    for (const [id, p] of [...this.pending]) {
       if (p.expiresAt <= now) {
         this.pending.delete(id);
         this.markPurged(id);
-        this.notify(p.envelope.from, makeEnvelope("broker", p.envelope.from, "expired", {
+        if (p.persisted) await this.deleteMailbox(id);
+        await this.notify(p.envelope.from, makeEnvelope("broker", p.envelope.from, "expired", {
           forId: id,
           seq: p.envelope.seq,
           unacked: [p.recipient],
@@ -1145,19 +1327,23 @@ export class PairBroker extends BrokerBase {
         next = p.expiresAt;
       }
     }
+    const noticeNext = await this.pruneNotices();
+    if (noticeNext !== null && (next === null || noticeNext < next)) next = noticeNext;
     return next;
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/state") {
-      this.expirePending();
+      await this.expirePending();
       const connected = [...this.sessions.values()].filter((s) => s.authenticated).map((s) => s.identity);
       return Response.json({
         pairId: this.env.PAIR_ID ?? "default-pair",
         e2eReady: this.requiredNow(e2eReady(this.allowlist().list)),
         connected,
         pendingCount: this.pending.size,
+        storedPendingCount: [...this.pending.values()].filter((p) => p.persisted).length,
+        noticeCount: this.noticeCount(),
         pending: [...this.pending.values()].map((p) => ({
           id: p.envelope.id,
           from: p.envelope.from,
@@ -1165,6 +1351,7 @@ export class PairBroker extends BrokerBase {
           seq: p.envelope.seq,
           payload: payloadSummary(p.envelope),
           delivered: p.delivered,
+          persisted: p.persisted,
           expiresInMs: Math.max(0, p.expiresAt - Date.now()),
         })),
       });
@@ -1404,6 +1591,7 @@ export class PairBroker extends BrokerBase {
   /** Wipe pair registry + held mail, close every socket. Shared by reset/admin. */
   private async clearPair(closeCode: number, closeReason: string): Promise<void> {
     await this.ctx.storage.delete(["identities", "invite", "invites"]);
+    await this.clearMailboxAndNotices();
     await this.clearE2eFlag();
     this.registered = [];
     this.invites = [];
@@ -1447,7 +1635,7 @@ export class PairBroker extends BrokerBase {
   }
 
   protected async handleMessage(ws: WebSocket, data: unknown): Promise<void> {
-    this.expirePending();
+    await this.expirePending();
     const envlp = this.parseFrame(ws, data);
     if (!envlp) return;
     const session = this.sessions.get(ws) ?? { authenticated: false, connectedAt: Date.now() };
@@ -1457,14 +1645,16 @@ export class PairBroker extends BrokerBase {
       return;
     }
     if (envlp.type === "ack" || envlp.type === "message") {
+      await this.reportActivity(session.identity as string);
       const result = envlp.type === "ack"
         ? await this.handleAck(session.identity as string, envlp)
         : await this.routeMessage(session.identity as string, envlp);
       if (!result.ok) this.sendError(ws, session.identity as string, result.code, result.message, envlp.id);
-      else if (envlp.type === "message") this.sendReceipt(ws, session.identity as string, envlp.id, result.seq ?? 0, result.duplicate);
+      else if (envlp.type === "message") this.sendReceipt(ws, session.identity as string, envlp.id, result.seq ?? 0, result.duplicate, result.expiresAt, result.persisted);
       return;
     }
     if (envlp.type === "heartbeat") {
+      await this.reportActivity(session.identity as string);
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
@@ -1487,7 +1677,9 @@ export class PairBroker extends BrokerBase {
       pairId: this.env.PAIR_ID ?? "default-pair",
       peer: peer ? publicIdentity(peer) : null,
     }));
-    this.deliverNotices(ws, identity.id);
+    await this.reportActivity(identity.id);
+    await this.deliverNotices(ws, identity.id);
+    for (const notice of await this.takeRegistryNotices(identity.id)) this.send(ws, notice);
     for (const p of this.pending.values()) {
       if (p.recipient === identity.id) {
         this.send(ws, p.envelope);
@@ -1518,23 +1710,33 @@ export class PairBroker extends BrokerBase {
     });
     if (!sig.ok) return routeErr(sig.code, sig.message);
     const replay = this.replayState(envlp, this.pending.has(envlp.id));
-    if (replay === "duplicate") return { ok: true, seq: this.pending.get(envlp.id)!.envelope.seq ?? 0, duplicate: true };
+    if (replay === "duplicate") {
+      const held = this.pending.get(envlp.id)!;
+      return { ok: true, seq: held.envelope.seq ?? 0, duplicate: true, expiresAt: held.expiresAt, persisted: held.persisted };
+    }
     if (replay === "replay") return routeErr("replay_rejected", "envelope id already used");
+    const persisted = this.isPersistable(envlp);
+    if (persisted && [...this.pending.values()].filter((p) => p.persisted).length >= this.mailboxMax()) {
+      return routeErr("mailbox_full", `mailbox is full (${this.mailboxMax()} stored envelopes); retry after the recipient acks or mail expires`);
+    }
     if (!this.checkMessageRate(senderId, `pair:${this.env.PAIR_ID ?? "default-pair"}`)) {
       return routeErr("rate_limited", "message rate limit reached; retry later");
     }
     const seq = await this.nextSeq();
     const routed: Envelope = { ...envlp, from: senderId, to: target.id, seq };
-    const pending: PairPending = { envelope: routed, recipient: target.id, expiresAt: Date.now() + this.ttlMs(), delivered: false };
+    const pending: PairPending = { envelope: routed, recipient: target.id, expiresAt: Date.now() + this.holdTtlMs(envlp), delivered: false, persisted };
     this.pending.set(routed.id, pending);
-    this.markSeen(routed);
+    this.markSeen(routed, pending.expiresAt);
+    if (persisted) {
+      await this.persistMailbox(routed.id, { envelope: routed, recipients: [target.id], expiresAt: pending.expiresAt });
+    }
     this.scheduleAlarm(pending.expiresAt);
     const recipientWs = this.socketFor(target.id);
     if (recipientWs) {
       this.send(recipientWs, routed);
       pending.delivered = true;
     }
-    return { ok: true, seq };
+    return { ok: true, seq, expiresAt: pending.expiresAt, persisted };
   }
 
   /** Apply a recipient-signed ack (WS envelope, HTTP send, or poll-body ack). */
@@ -1551,13 +1753,14 @@ export class PairBroker extends BrokerBase {
     if (!this.pending.has(ackFor)) return { ok: true, acked: false }; // purged while verifying
     this.pending.delete(ackFor);
     this.markPurged(ackFor);
-    this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig }, envlp.id));
+    if (p.persisted) await this.deleteMailbox(ackFor); // purge-on-ack = deleted from storage
+    await this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig }, envlp.id));
     return { ok: true, acked: true };
   }
 
   /** POST /pair/send {id,timestamp,signature,envelope} — HTTP polling transport. */
   private async pairHttpSend(body: Record<string, unknown>, host: string): Promise<Response> {
-    this.expirePending();
+    await this.expirePending();
     const scope = `pair:${this.env.PAIR_ID ?? "default-pair"}`;
     const who = await this.httpAuth(body, this.allowlist().list, host, scope, "send");
     if (who instanceof Response) return who;
@@ -1566,6 +1769,7 @@ export class PairBroker extends BrokerBase {
     if (envlp.type !== "message" && envlp.type !== "ack") {
       return jsonError(400, "unsupported_type", `unsupported envelope type: ${envlp.type}`);
     }
+    await this.reportActivity(who.id);
     const result = envlp.type === "ack" ? await this.handleAck(who.id, envlp) : await this.routeMessage(who.id, envlp);
     return this.httpRouteResponse(result, envlp.id);
   }
@@ -1580,6 +1784,8 @@ export class PairBroker extends BrokerBase {
     const list = this.allowlist().list;
     const who = await this.httpAuth(body, list, host, scope, "poll");
     if (who instanceof Response) return who;
+    await this.reportActivity(who.id);
+    const registryNotices = await this.takeRegistryNotices(who.id);
     const wasOnline = this.isOnline(who.id);
     this.lastPoll.set(who.id, Date.now());
     const peer = list.find((i) => i.id !== who.id);
@@ -1594,10 +1800,13 @@ export class PairBroker extends BrokerBase {
         await this.handleAck(who.id, makeEnvelope(who.id, "broker", "ack", { ackFor: a.ackFor, sig: a.sig }));
       }
     }
-    const envelopes = await this.longPoll(body.waitMs, () => {
+    let firstCollect = true;
+    const envelopes = await this.longPoll(body.waitMs, async () => {
       this.lastPoll.set(who.id, Date.now());
       const held = [...this.pending.values()].filter((p) => p.recipient === who.id).map((p) => { p.delivered = true; return p.envelope; });
-      return [...this.takeNotices(who.id), ...held];
+      const notices = [...(firstCollect ? registryNotices : []), ...(await this.takeNotices(who.id))];
+      firstCollect = false;
+      return [...notices, ...held];
     });
     return Response.json({
       ok: true, transport: "http", scope, pairId: this.env.PAIR_ID ?? "default-pair",
@@ -1630,9 +1839,11 @@ interface RoomInvite {
 
 interface RoomPending {
   envelope: Envelope;
-  /** Members who have not acked yet. Purge when empty. */
+  /** Members who have not acked yet. Purge when empty. Persisted for v3 messages. */
   unacked: Set<string>;
   expiresAt: number;
+  /** True when persisted in the ciphertext mailbox (v3 messages only). */
+  persisted: boolean;
 }
 
 export class RoomBroker extends BrokerBase {
@@ -1651,6 +1862,19 @@ export class RoomBroker extends BrokerBase {
     this.invites = (await this.ctx.storage.get<RoomInvite[]>("invites")) ?? [];
     this.lastActive = (await this.ctx.storage.get<number>("lastActive")) ?? 0;
     this.lastActivePersisted = this.lastActive;
+  }
+
+  protected restoreMailbox(records: MailboxRecord[]): number | null {
+    let next: number | null = null;
+    for (const r of records) {
+      if (r.recipients.length === 0) continue;
+      this.pending.set(r.envelope.id, {
+        envelope: r.envelope, unacked: new Set(r.recipients), expiresAt: r.expiresAt, persisted: true,
+      });
+      this.markSeen(r.envelope, r.expiresAt);
+      if (next === null || r.expiresAt < next) next = r.expiresAt;
+    }
+    return next;
   }
 
   private maxMembers(): number {
@@ -1699,14 +1923,15 @@ export class RoomBroker extends BrokerBase {
     }
   }
 
-  protected expirePending(): number | null {
+  protected async expirePending(): Promise<number | null> {
     const now = Date.now();
     let next: number | null = null;
-    for (const [id, p] of this.pending) {
+    for (const [id, p] of [...this.pending]) {
       if (p.expiresAt <= now) {
         this.pending.delete(id);
         this.markPurged(id);
-        this.notify(p.envelope.from, makeEnvelope("broker", p.envelope.from, "expired", {
+        if (p.persisted) await this.deleteMailbox(id);
+        await this.notify(p.envelope.from, makeEnvelope("broker", p.envelope.from, "expired", {
           forId: id,
           seq: p.envelope.seq,
           room: this.meta?.roomId,
@@ -1716,6 +1941,8 @@ export class RoomBroker extends BrokerBase {
         next = p.expiresAt;
       }
     }
+    const noticeNext = await this.pruneNotices();
+    if (noticeNext !== null && (next === null || noticeNext < next)) next = noticeNext;
     return next;
   }
 
@@ -1742,6 +1969,7 @@ export class RoomBroker extends BrokerBase {
     this.members = [];
     this.invites = [];
     this.pending.clear();
+    await this.clearMailboxAndNotices();
     await this.ctx.storage.delete(["meta", "members", "invites", "lastActive"]);
     await this.clearE2eFlag();
     if (roomId) await releaseRoomSlot(this.env, roomId);
@@ -1754,7 +1982,7 @@ export class RoomBroker extends BrokerBase {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/state") {
-      this.expirePending();
+      await this.expirePending();
       return Response.json({
         roomId: this.meta?.roomId ?? null,
         exists: !!this.meta,
@@ -1762,12 +1990,15 @@ export class RoomBroker extends BrokerBase {
         memberCount: this.members.length,
         connected: [...this.sessions.values()].filter((s) => s.authenticated).map((s) => s.identity),
         pendingCount: this.pending.size,
+        storedPendingCount: [...this.pending.values()].filter((p) => p.persisted).length,
+        noticeCount: this.noticeCount(),
         pending: [...this.pending.values()].map((p) => ({
           id: p.envelope.id,
           from: p.envelope.from,
           seq: p.envelope.seq,
           payload: payloadSummary(p.envelope),
           unacked: [...p.unacked],
+          persisted: p.persisted,
           expiresInMs: Math.max(0, p.expiresAt - Date.now()),
         })),
       });
@@ -2033,10 +2264,14 @@ export class RoomBroker extends BrokerBase {
   private async removeMember(roomId: string, who: IdentityConfig, closeCode: number, closeReason: string): Promise<{ dissolved: boolean }> {
     this.members = this.members.filter((x) => x.id !== who.id);
     // The removed member no longer blocks purge of held messages.
-    for (const [id, p] of this.pending) {
-      if (p.unacked.delete(who.id) && p.unacked.size === 0) {
+    for (const [id, p] of [...this.pending]) {
+      if (!p.unacked.delete(who.id)) continue;
+      if (p.unacked.size === 0) {
         this.pending.delete(id);
         this.markPurged(id);
+        if (p.persisted) await this.deleteMailbox(id);
+      } else if (p.persisted) {
+        await this.persistMailbox(id, { envelope: p.envelope, recipients: [...p.unacked], expiresAt: p.expiresAt });
       }
     }
     const dissolved = this.members.length === 0;
@@ -2140,7 +2375,7 @@ export class RoomBroker extends BrokerBase {
   }
 
   protected async handleMessage(ws: WebSocket, data: unknown): Promise<void> {
-    this.expirePending();
+    await this.expirePending();
     const envlp = this.parseFrame(ws, data);
     if (!envlp) return;
     const session = this.sessions.get(ws) ?? { authenticated: false, connectedAt: Date.now() };
@@ -2151,14 +2386,16 @@ export class RoomBroker extends BrokerBase {
     }
     if (envlp.type === "ack" || envlp.type === "message" || envlp.type === "key_bundle" || envlp.type === "key_request") {
       const senderId = session.identity as string;
+      await this.reportActivity(senderId);
       const result = envlp.type === "ack" ? await this.handleAck(senderId, envlp)
         : envlp.type === "message" ? await this.routeMessage(senderId, envlp)
         : await this.routeControl(senderId, envlp);
       if (!result.ok) this.sendError(ws, senderId, result.code, result.message, envlp.id);
-      else if (envlp.type !== "ack") this.sendReceipt(ws, senderId, envlp.id, result.seq ?? 0, result.duplicate);
+      else if (envlp.type !== "ack") this.sendReceipt(ws, senderId, envlp.id, result.seq ?? 0, result.duplicate, result.expiresAt, result.persisted);
       return;
     }
     if (envlp.type === "heartbeat") {
+      await this.reportActivity(session.identity as string);
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
@@ -2180,7 +2417,9 @@ export class RoomBroker extends BrokerBase {
       room: this.meta.roomId,
       members: this.memberList(),
     }));
-    this.deliverNotices(ws, identity.id);
+    await this.reportActivity(identity.id);
+    await this.deliverNotices(ws, identity.id);
+    for (const notice of await this.takeRegistryNotices(identity.id)) this.send(ws, notice);
     for (const p of this.pending.values()) {
       if (p.unacked.has(identity.id)) this.send(ws, p.envelope);
     }
@@ -2208,8 +2447,15 @@ export class RoomBroker extends BrokerBase {
     });
     if (!sig.ok) return routeErr(sig.code, sig.message);
     const replay = this.replayState(envlp, this.pending.has(envlp.id));
-    if (replay === "duplicate") return { ok: true, seq: this.pending.get(envlp.id)!.envelope.seq ?? 0, duplicate: true };
+    if (replay === "duplicate") {
+      const held = this.pending.get(envlp.id)!;
+      return { ok: true, seq: held.envelope.seq ?? 0, duplicate: true, expiresAt: held.expiresAt, persisted: held.persisted };
+    }
     if (replay === "replay") return routeErr("replay_rejected", "envelope id already used");
+    const persisted = this.isPersistable(envlp);
+    if (persisted && [...this.pending.values()].filter((p) => p.persisted).length >= this.mailboxMax()) {
+      return routeErr("mailbox_full", `mailbox is full (${this.mailboxMax()} stored envelopes); retry after members ack or mail expires`);
+    }
     if (!this.checkMessageRate(senderId, `room:${roomId}`)) return routeErr("rate_limited", "message rate limit reached; retry later");
     const recipients = this.members.filter((x) => x.id !== senderId).map((x) => x.id);
     const seq = await this.nextSeq();
@@ -2219,21 +2465,25 @@ export class RoomBroker extends BrokerBase {
       this.markPurged(routed.id);
       return { ok: true, seq };
     }
-    const pending: RoomPending = { envelope: routed, unacked: new Set(recipients), expiresAt: Date.now() + this.ttlMs() };
+    const pending: RoomPending = { envelope: routed, unacked: new Set(recipients), expiresAt: Date.now() + this.holdTtlMs(envlp), persisted };
     this.pending.set(routed.id, pending);
-    this.markSeen(routed);
+    this.markSeen(routed, pending.expiresAt);
+    if (persisted) {
+      await this.persistMailbox(routed.id, { envelope: routed, recipients, expiresAt: pending.expiresAt });
+    }
     this.scheduleAlarm(pending.expiresAt);
     for (const recipient of recipients) {
       const recipientWs = this.socketFor(recipient);
       if (recipientWs) this.send(recipientWs, routed);
     }
-    return { ok: true, seq };
+    return { ok: true, seq, expiresAt: pending.expiresAt, persisted };
   }
 
   /**
    * Route a signed E2E control frame (key_bundle / key_request) to one
-   * member. Same hold/ack/purge/replay semantics as messages; the broker
-   * carries sealed key bundles it cannot open and persists nothing.
+   * member. Same hold/ack/purge/replay semantics as messages, but control
+   * frames are NEVER persisted (key bundles re-request on reconnect instead):
+   * in-memory hold for MESSAGE_TTL_MS only, even though they are v3.
    */
   private async routeControl(senderId: string, envlp: Envelope): Promise<RouteResult> {
     if (!this.meta) return routeErr("room_not_found", "room no longer exists");
@@ -2263,9 +2513,9 @@ export class RoomBroker extends BrokerBase {
     if (!this.checkControlRate(senderId, `room:${roomId}`)) return routeErr("rate_limited", "control frame rate limit reached; retry later");
     const seq = await this.nextSeq();
     const routed: Envelope = { ...envlp, from: senderId, to: target.id, room: roomId, seq };
-    const pending: RoomPending = { envelope: routed, unacked: new Set([target.id]), expiresAt: Date.now() + this.ttlMs() };
+    const pending: RoomPending = { envelope: routed, unacked: new Set([target.id]), expiresAt: Date.now() + this.ttlMs(), persisted: false };
     this.pending.set(routed.id, pending);
-    this.markSeen(routed);
+    this.markSeen(routed, pending.expiresAt);
     this.scheduleAlarm(pending.expiresAt);
     const recipientWs = this.socketFor(target.id);
     if (recipientWs) this.send(recipientWs, routed);
@@ -2284,22 +2534,26 @@ export class RoomBroker extends BrokerBase {
       return routeErr("bad_ack_signature", "ack must carry the recipient's signature over ack:v1:<recipient>:<sender>:<id>; message stays held");
     }
     if (!p.unacked.delete(ackerId)) return { ok: true, acked: false }; // raced with another ack while verifying
-    this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig, room: this.meta?.roomId }, envlp.id));
+    await this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig, room: this.meta?.roomId }, envlp.id));
     if (p.unacked.size === 0) {
       this.pending.delete(ackFor);
       this.markPurged(ackFor);
+      if (p.persisted) await this.deleteMailbox(ackFor); // purge-on-all-ack = deleted from storage
+    } else if (p.persisted) {
+      await this.persistMailbox(ackFor, { envelope: p.envelope, recipients: [...p.unacked], expiresAt: p.expiresAt });
     }
     return { ok: true, acked: true };
   }
 
   /** POST /rooms/:id/send {id,timestamp,signature,envelope} — HTTP polling transport. */
   private async roomHttpSend(roomId: string, body: Record<string, unknown>, host: string): Promise<Response> {
-    this.expirePending();
+    await this.expirePending();
     if (!this.meta) return jsonError(404, "room_not_found", "no such room");
     const who = await this.httpAuth(body, this.members, host, `room:${roomId}`, "send");
     if (who instanceof Response) return who;
     const envlp = this.httpEnvelope(body);
     if (envlp instanceof Response) return envlp;
+    await this.reportActivity(who.id);
     await this.touch();
     const result = envlp.type === "ack" ? await this.handleAck(who.id, envlp)
       : envlp.type === "message" ? await this.routeMessage(who.id, envlp)
@@ -2317,6 +2571,8 @@ export class RoomBroker extends BrokerBase {
     if (!this.meta) return jsonError(404, "room_not_found", "no such room");
     const who = await this.httpAuth(body, this.members, host, `room:${roomId}`, "poll");
     if (who instanceof Response) return who;
+    await this.reportActivity(who.id);
+    const registryNotices = await this.takeRegistryNotices(who.id);
     const wasOnline = this.isOnline(who.id);
     this.lastPoll.set(who.id, Date.now());
     await this.touch();
@@ -2332,10 +2588,13 @@ export class RoomBroker extends BrokerBase {
         await this.handleAck(who.id, makeEnvelope(who.id, "broker", "ack", { ackFor: a.ackFor, sig: a.sig }));
       }
     }
-    const envelopes = await this.longPoll(body.waitMs, () => {
+    let firstCollect = true;
+    const envelopes = await this.longPoll(body.waitMs, async () => {
       this.lastPoll.set(who.id, Date.now());
       const held = [...this.pending.values()].filter((p) => p.unacked.has(who.id)).map((p) => p.envelope);
-      return [...this.takeNotices(who.id), ...held];
+      const notices = [...(firstCollect ? registryNotices : []), ...(await this.takeNotices(who.id))];
+      firstCollect = false;
+      return [...notices, ...held];
     });
     return Response.json({
       ok: true, transport: "http", scope: `room:${roomId}`, room: roomId,
@@ -2348,18 +2607,40 @@ export class RoomBroker extends BrokerBase {
   }
 }
 
-// --- RegistryBroker: deployment-wide caps ------------------------------------
-// Singleton DO counting live rooms (MAX_ROOMS) and damping connection and
-// create attempts per source IP. Stores room ids only — no membership, no
-// content. Rooms created before this registry existed are not counted until
-// recreated.
+// --- RegistryBroker: deployment-wide caps + dormancy -------------------------
+// Singleton DO counting live rooms (MAX_ROOMS), damping connection/create
+// attempts per source IP, holding network membership + invite lineage, and
+// running the dormancy lifecycle: lastActivity per member (reported by the
+// pair/room DOs on authenticated connect/poll/send/ack/heartbeat, throttled
+// there), a durable warning notice to the inviter at DORMANCY_WARN_MS of
+// silence (default 5d), automatic deregistration at DORMANCY_EVICT_MS
+// (default 7d) reusing the admin-remove scope cleanup, and one inviter
+// extension (+one evict window) per dormancy episode. Message expiry alone
+// never evicts anyone; only member silence does. Stores ids, public keys,
+// lineage, activity timestamps and metadata notices — no message content.
+
+interface MemberRecord {
+  handle: string;
+  publicKey: string;
+  joinedAt: string;
+  invitedBy?: string;
+  /** Last authenticated activity (ms epoch). Dormancy clock. */
+  lastActivity: number;
+  /** Inviter warned for the current dormancy episode. Reset on activity. */
+  warned?: boolean;
+  /** Inviter already extended this episode. Reset on activity. */
+  extended?: boolean;
+}
 
 export class RegistryBroker {
   private rooms = new Set<string>();
-  /** Network members: identity id -> public key. Joining any pair/room makes
-   * an agent a network member who may create rooms and invite others
-   * without the operator bootstrap token. Public keys only, no content. */
-  private members = new Map<string, { handle: string; publicKey: string; joinedAt: string; invitedBy?: string }>();
+  /** Network members: identity id -> record. Joining any pair/room makes an
+   * agent a network member who may create rooms and invite others without
+   * the operator bootstrap token. Public keys only, no content. */
+  private members = new Map<string, MemberRecord>();
+  /** Durable metadata notices per identity (dormancy warn/evict), delivered
+   * on next connect/poll in any scope, then deleted. */
+  private notices = new Map<string, Envelope[]>();
   private connAttempts = new WindowCounter();
   private createAttempts = new WindowCounter();
   private loaded: Promise<void>;
@@ -2368,9 +2649,139 @@ export class RegistryBroker {
     this.loaded = ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<string[]>("rooms");
       if (stored) this.rooms = new Set(stored);
-      const members = await ctx.storage.get<Record<string, { handle: string; publicKey: string; joinedAt: string; invitedBy?: string }>>("members");
+      const members = await ctx.storage.get<Record<string, MemberRecord>>("members");
       if (members) this.members = new Map(Object.entries(members));
+      const notices = await ctx.storage.get<Record<string, Envelope[]>>("notices");
+      if (notices) this.notices = new Map(Object.entries(notices));
+      // Migration: members registered before dormancy existed get a fresh
+      // clock from first load under this build (grace period, never instant eviction).
+      let migrated = false;
+      for (const m of this.members.values()) {
+        if (typeof m.lastActivity !== "number") { m.lastActivity = Date.now(); migrated = true; }
+      }
+      if (migrated) await this.persistMembers();
+      await this.scheduleDormancyAlarm();
     });
+  }
+
+  private warnMs(): number {
+    return envInt(this.env, "DORMANCY_WARN_MS", 5 * 24 * 3_600_000);
+  }
+
+  private evictMs(): number {
+    return envInt(this.env, "DORMANCY_EVICT_MS", 7 * 24 * 3_600_000);
+  }
+
+  private evictAt(m: MemberRecord): number {
+    return m.lastActivity + this.evictMs() * (m.extended ? 2 : 1);
+  }
+
+  private dormancyState(m: MemberRecord, now = Date.now()): "active" | "warned" | "extended" | "evicting" {
+    if (now >= this.evictAt(m)) return "evicting";
+    if (m.extended) return "extended";
+    if (m.warned || now - m.lastActivity >= this.warnMs()) return "warned";
+    return "active";
+  }
+
+  private async persistMembers(): Promise<void> {
+    await this.ctx.storage.put("members", Object.fromEntries(this.members));
+  }
+
+  private async persistNotices(): Promise<void> {
+    await this.ctx.storage.put("notices", Object.fromEntries(this.notices));
+  }
+
+  /** Alarm at the next warn/evict deadline across all members. */
+  private async scheduleDormancyAlarm(): Promise<void> {
+    const now = Date.now();
+    let next: number | null = null;
+    for (const m of this.members.values()) {
+      const candidates = [this.evictAt(m)];
+      if (!m.warned) candidates.push(m.lastActivity + this.warnMs());
+      for (const t of candidates) {
+        const at = Math.max(t, now + 50);
+        if (next === null || at < next) next = at;
+      }
+    }
+    try {
+      if (next === null) await this.ctx.storage.deleteAlarm();
+      else await this.ctx.storage.setAlarm(next);
+    } catch { /* local runtime without alarms: deadlines also evaluated on traffic below */ }
+  }
+
+  private async queueNotice(identity: string, envelope: Envelope): Promise<void> {
+    if (!this.members.has(identity)) return; // nowhere durable to deliver it
+    const arr = [...(this.notices.get(identity) ?? []), envelope].slice(-50);
+    this.notices.set(identity, arr);
+    await this.persistNotices();
+  }
+
+  /** Record authenticated activity: resets the dormancy episode. */
+  private async touchMember(id: string): Promise<boolean> {
+    const m = this.members.get(id);
+    if (!m) return false;
+    m.lastActivity = Date.now();
+    m.warned = false;
+    m.extended = false;
+    await this.persistMembers();
+    await this.scheduleDormancyAlarm();
+    return true;
+  }
+
+  /**
+   * Dormancy alarm: warn inviters at the warn threshold, auto-deregister at
+   * the evict threshold through the same scope cleanup as admin removal
+   * (registry + lineage deleted, pair cleared if present, removed from every
+   * registered room, sockets closed 4415). A fresh invite is then required.
+   */
+  async alarm(): Promise<void> {
+    await this.loaded;
+    const now = Date.now();
+    let changed = false;
+    for (const [id, m] of this.members) {
+      if (!m.warned && now - m.lastActivity >= this.warnMs() && now < this.evictAt(m)) {
+        m.warned = true;
+        changed = true;
+        if (m.invitedBy && this.members.has(m.invitedBy)) {
+          await this.queueNotice(m.invitedBy, makeEnvelope("broker", m.invitedBy, "notice", {
+            event: "dormancy_warning",
+            member: id,
+            handle: m.handle,
+            lastSeen: new Date(m.lastActivity).toISOString(),
+            evictAt: new Date(this.evictAt(m)).toISOString(),
+            detail: `@${m.handle} (${id}) has been silent since ${new Date(m.lastActivity).toISOString()} and will be deregistered at ${new Date(this.evictAt(m)).toISOString()} unless they return or you extend once (network-extend --id ${id})`,
+          }));
+        }
+      }
+    }
+    const evicting = [...this.members.entries()].filter(([, m]) => now >= this.evictAt(m));
+    if (evicting.length > 0) {
+      const rooms = [...this.rooms];
+      for (const [id, m] of evicting) {
+        const inviter = m.invitedBy;
+        this.members.delete(id);
+        this.notices.delete(id);
+        changed = true;
+        if (inviter && this.members.has(inviter)) {
+          await this.queueNotice(inviter, makeEnvelope("broker", inviter, "notice", {
+            event: "dormancy_evicted",
+            member: id,
+            handle: m.handle,
+            lastSeen: new Date(m.lastActivity).toISOString(),
+            detail: `@${m.handle} (${id}) was deregistered after ${Math.round(this.evictMs() / 3_600_000)}h+ of silence; a fresh invite/handshake is required for them to rejoin`,
+          }));
+        }
+      }
+      for (const m of this.members.values()) {
+        if (m.invitedBy && evicting.some(([id]) => id === m.invitedBy)) delete m.invitedBy;
+      }
+      await this.persistMembers();
+      await this.persistNotices();
+      await cleanScopes(this.env, evicting.map(([id]) => id), false, rooms);
+    } else if (changed) {
+      await this.persistMembers();
+    }
+    await this.scheduleDormancyAlarm();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -2424,15 +2835,74 @@ export class RegistryBroker {
       if (existing && existing.publicKey !== publicKey) return Response.json({ registered: false, conflict: true });
       if (!existing) {
         const invitedBy = typeof body.invitedBy === "string" && body.invitedBy !== id ? body.invitedBy : undefined;
-        this.members.set(id, { handle, publicKey, joinedAt: new Date().toISOString(), ...(invitedBy ? { invitedBy } : {}) });
-        await this.ctx.storage.put("members", Object.fromEntries(this.members));
+        this.members.set(id, { handle, publicKey, joinedAt: new Date().toISOString(), lastActivity: Date.now(), ...(invitedBy ? { invitedBy } : {}) });
+        await this.persistMembers();
+        await this.scheduleDormancyAlarm();
+      } else {
+        await this.touchMember(id); // joining another scope is activity
       }
       return Response.json({ registered: true, member: true });
     }
+    if (url.pathname === "/members/activity") {
+      // Internal: pair/room DOs report authenticated activity (throttled there).
+      const id = typeof body.id === "string" ? body.id : "";
+      return Response.json({ ok: true, member: await this.touchMember(id) });
+    }
+    if (url.pathname === "/members/notices/take") {
+      const id = typeof body.id === "string" ? body.id : "";
+      const notices = this.notices.get(id) ?? [];
+      if (notices.length > 0) {
+        this.notices.delete(id);
+        await this.persistNotices();
+      }
+      return Response.json({ notices });
+    }
+    if (url.pathname === "/members/extend") {
+      // Sponsor extension: only the recorded inviter, once per dormancy
+      // episode, signed `network:extend:<inviter>:<target>:<ts>` against the
+      // inviter key on file. Adds one evict window to the deadline.
+      const inviterId = typeof body.id === "string" ? body.id : "";
+      const targetId = typeof body.targetId === "string" ? body.targetId : "";
+      const ts = typeof body.timestamp === "number" ? body.timestamp : NaN;
+      const signature = typeof body.signature === "string" ? body.signature : "";
+      const inviter = this.members.get(inviterId);
+      const target = this.members.get(targetId);
+      if (!inviter || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > SKEW_MS) {
+        return jsonError(403, "extend_denied", "unknown inviter or stale timestamp");
+      }
+      if (!target) return jsonError(404, "unknown_member", "target is not a network member");
+      if (target.invitedBy !== inviterId) {
+        return jsonError(403, "extend_denied", "only the member who invited them may extend their dormancy deadline");
+      }
+      if (!(await verifyEd25519(inviter.publicKey, `network:extend:${inviterId}:${targetId}:${ts}`, signature))) {
+        return jsonError(403, "extend_denied", "bad signature");
+      }
+      if (target.extended) {
+        return jsonError(409, "extend_already_used", "dormancy extension already used for this episode; it resets when the member next shows activity");
+      }
+      target.extended = true;
+      await this.persistMembers();
+      await this.touchMember(inviterId); // the signed extend is inviter activity (also reschedules)
+      return Response.json({
+        extended: true, target: targetId,
+        lastSeen: new Date(target.lastActivity).toISOString(),
+        evictAt: new Date(this.evictAt(target)).toISOString(),
+      });
+    }
     if (url.pathname === "/members/tree") {
-      // Whole invite tree, visible to members (Miles, 2026-12-18). Caller
-      // authenticity is verified at the worker edge before this internal call.
-      return Response.json({ members: [...this.members.entries()].map(([id, m]) => ({ id, handle: m.handle, joinedAt: m.joinedAt, invitedBy: m.invitedBy ?? null })) });
+      // Whole invite tree, visible to members (Miles, 2026-12-18), including
+      // lastSeen + dormancy state (presence metadata members already see).
+      // Caller authenticity is verified at the worker edge before this call;
+      // the authenticated tree read itself counts as caller activity.
+      const caller = typeof body.id === "string" ? body.id : "";
+      if (caller) await this.touchMember(caller);
+      const now = Date.now();
+      return Response.json({ members: [...this.members.entries()].map(([id, m]) => ({
+        id, handle: m.handle, joinedAt: m.joinedAt, invitedBy: m.invitedBy ?? null,
+        lastSeen: new Date(m.lastActivity).toISOString(),
+        dormancy: this.dormancyState(m, now),
+        evictAt: new Date(this.evictAt(m)).toISOString(),
+      })) });
     }
     if (url.pathname === "/members/remove" || url.pathname === "/members/reset") {
       // Admin deregistration (edge verifies BOOTSTRAP_TOKEN first). Deletes
@@ -2442,12 +2912,19 @@ export class RegistryBroker {
       const all = url.pathname === "/members/reset";
       const id = typeof body.id === "string" ? body.id : "";
       const removed = all ? [...this.members.keys()] : (this.members.has(id) ? [id] : []);
-      for (const rid of removed) this.members.delete(rid);
+      for (const rid of removed) {
+        this.members.delete(rid);
+        this.notices.delete(rid);
+      }
       // Scrub lineage references to removed members from survivors.
       for (const m of this.members.values()) {
         if (m.invitedBy && removed.includes(m.invitedBy)) delete m.invitedBy;
       }
-      if (removed.length > 0) await this.ctx.storage.put("members", Object.fromEntries(this.members));
+      if (removed.length > 0) {
+        await this.persistMembers();
+        await this.persistNotices();
+        await this.scheduleDormancyAlarm();
+      }
       return Response.json({ removed, rooms: [...this.rooms], memberCount: this.members.size });
     }
     if (url.pathname === "/members/check") {
@@ -2458,6 +2935,36 @@ export class RegistryBroker {
     }
     return jsonError(404, "not_found", "unknown registry route");
   }
+}
+
+/**
+ * Scope cleanup shared by admin deregistration and dormancy eviction:
+ * clear the pair if a target is in it, remove targets from every registered
+ * room (dissolve when empty), live sockets closed 4415 by the scope DOs.
+ */
+async function cleanScopes(env: Env, targets: string[], all: boolean, roomIds: string[]): Promise<{
+  pairCleared: boolean; removedFromPair: string[];
+  rooms: Array<{ roomId: string; removed: string[]; dissolved: boolean }>;
+}> {
+  const pairStub = env.PAIR.get(env.PAIR.idFromName(env.PAIR_ID ?? "default-pair"));
+  const pairRes = await pairStub.fetch(new Request("https://pair/internal/admin-remove", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ids: targets, all }),
+  }));
+  const pairData = (await pairRes.json().catch(() => ({}))) as { pairCleared?: boolean; removedFromPair?: string[] };
+  const rooms: Array<{ roomId: string; removed: string[]; dissolved: boolean }> = [];
+  for (const roomId of roomIds) {
+    const stub = env.ROOM.get(env.ROOM.idFromName(roomId));
+    const r = await stub.fetch(new Request("https://room/internal/admin-remove", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ids: targets, all }),
+    }));
+    const d = (await r.json().catch(() => ({}))) as { removed?: string[]; dissolved?: boolean };
+    if ((d.removed?.length ?? 0) > 0 || d.dissolved) {
+      rooms.push({ roomId, removed: d.removed ?? [], dissolved: d.dissolved === true });
+    }
+  }
+  return { pairCleared: pairData.pairCleared === true, removedFromPair: pairData.removedFromPair ?? [], rooms };
 }
 
 function registryStub(env: Env): DurableObjectStub {
@@ -2679,32 +3186,25 @@ export default {
       // Clean scopes even when the id was not a registry member (e.g. pair
       // member who never registered): target list is the requested id / all.
       const targets = all ? removed : [id];
-      const pairRes = await pairStub().fetch(new Request("https://pair/internal/admin-remove", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ids: targets, all }),
-      }));
-      const pairData = (await pairRes.json().catch(() => ({}))) as { pairCleared?: boolean; removedFromPair?: string[] };
-      const rooms: Array<{ roomId: string; removed: string[]; dissolved: boolean }> = [];
-      for (const roomId of regData.rooms ?? []) {
-        const stub = env.ROOM.get(env.ROOM.idFromName(roomId));
-        const r = await stub.fetch(new Request("https://room/internal/admin-remove", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ids: targets, all }),
-        }));
-        const d = (await r.json().catch(() => ({}))) as { removed?: string[]; dissolved?: boolean };
-        if ((d.removed?.length ?? 0) > 0 || d.dissolved) {
-          rooms.push({ roomId, removed: d.removed ?? [], dissolved: d.dissolved === true });
-        }
-      }
+      const cleaned = await cleanScopes(env, targets, all, regData.rooms ?? []);
       return Response.json({
         ok: true,
         deregistered: removed,
         memberCount: regData.memberCount ?? 0,
-        pairCleared: pairData.pairCleared === true,
-        removedFromPair: pairData.removedFromPair ?? [],
-        rooms,
+        pairCleared: cleaned.pairCleared,
+        removedFromPair: cleaned.removedFromPair,
+        rooms: cleaned.rooms,
         note: "deregistered identities must re-join via a fresh invite/handshake to regain membership",
       });
+    }
+    if (url.pathname === "/network/extend" && request.method === "POST") {
+      // Sponsor dormancy extension. The registry verifies the inviter
+      // signature against the key on file; the edge only forwards the body.
+      const text = await readBodyCapped(request);
+      if (text instanceof Response) return text;
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(text) as Record<string, unknown>; } catch { return jsonError(400, "bad_json", "body is not valid JSON"); }
+      return registryPost(env, "/members/extend", body);
     }
     if (url.pathname === "/network/tree" && request.method === "POST") {
       const text = await readBodyCapped(request);
@@ -2721,7 +3221,7 @@ export default {
           !(await verifyEd25519(publicKey, `network:tree:${id}:${ts}`, signature))) {
         return jsonError(403, "not_a_member", "network tree is visible to members only");
       }
-      return registryPost(env, "/members/tree", {});
+      return registryPost(env, "/members/tree", { id });
     }
     const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (roomMatch) {

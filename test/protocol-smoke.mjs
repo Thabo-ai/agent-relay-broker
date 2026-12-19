@@ -77,6 +77,9 @@ try {
     `ALLOWLIST_JSON='${JSON.stringify(allowlist)}'`,
     `PAIR_ID=smoke-pair`,
     `MESSAGE_TTL_MS=${TTL_MS}`,
+    // v3 ciphertext now persists in the mailbox; the expiry checks below
+    // exercise MAILBOX_TTL_MS (plaintext v2 keeps the in-memory TTL).
+    `MAILBOX_TTL_MS=${TTL_MS}`,
     `DEBUG_STATE=1`,
     "",
   ].join("\n"));
@@ -134,7 +137,7 @@ try {
   const bob2Got = waitFor(bob2, "message", (m) => m.text === "queued hello");
   await bob2.connect();
   await bob2Got;
-  record("offline peer message held in memory, delivered on reconnect within TTL", true);
+  record("offline peer ciphertext held in mailbox, delivered on reconnect within TTL", true);
   record("broker purges queued envelope after ack", await waitPendingZero());
 
   // 6. Message to offline peer past TTL is purged, never delivered.

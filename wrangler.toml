@@ -8,11 +8,13 @@ compatibility_date = "2025-04-01"
 # operator, made only after BOOTSTRAP_TOKEN is set (see docs/operations.md).
 workers_dev = false
 
-# Two Durable Object classes: PairBroker (one instance per pair) and
-# RoomBroker (one instance per room). Both are SQLite-backed (required for
-# the Workers Free plan), but message content is never stored: DO storage
-# holds only registries (identities/members, hashed invites, room metadata,
-# sequence counters).
+# Durable Object classes: PairBroker (one instance per pair), RoomBroker
+# (one instance per room), RegistryBroker (singleton: membership, dormancy).
+# All are SQLite-backed (required for the Workers Free plan). Retention:
+# v3 CIPHERTEXT message envelopes persist in DO storage until acked by every
+# recipient (then deleted) or MAILBOX_TTL_MS expires. Plaintext v2 envelopes
+# and key_bundle/key_request control frames are never persisted (in-memory
+# hold only). See DEPLOYMENT.md retention statement.
 [[durable_objects.bindings]]
 name = "PAIR"
 class_name = "PairBroker"
@@ -46,8 +48,20 @@ PAIR_ID = "default-pair"
 # Public keys are not secret. For local dev, override in .dev.vars (gitignored).
 # HMAC fallback identities can authenticate but cannot sign v2 message envelopes.
 ALLOWLIST_JSON = "[]"
-# In-flight envelopes for offline recipients are held in memory only, then purged.
+# In-memory hold for signed-plaintext v2 envelopes + key control frames.
+# Plaintext is never persisted; this TTL only bounds the memory hold.
 MESSAGE_TTL_MS = "600000"
+# Persisted ciphertext mailbox (v3 message envelopes only): stored in DO
+# storage until every recipient acks (purge = deleted) or this expires (7d).
+MAILBOX_TTL_MS = "604800000"
+# Per-scope cap on stored ciphertext envelopes; beyond it senders get an
+# explicit mailbox_full error (never a silent drop).
+MAILBOX_MAX_ENVELOPES = "500"
+# Dormancy: member silence (no authenticated connect/poll/send/ack/heartbeat)
+# warns the inviter at 5d and auto-deregisters at 7d. The inviter may extend
+# once per episode (+7d) via POST /network/extend.
+DORMANCY_WARN_MS = "432000000"
+DORMANCY_EVICT_MS = "604800000"
 # Per-frame cap. Lowered from 1 MiB: room fan-out amplifies each frame.
 MAX_MESSAGE_BYTES = "262144"
 # Invite code lifetimes (pair and room).

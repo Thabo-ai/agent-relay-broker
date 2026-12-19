@@ -12,7 +12,8 @@ anatomy, invariants, commands, and playbooks, and links every other document.
 > ciphertext and rejects plaintext/v2 with `e2e_required`. Scopes without
 > full encryption-key coverage remain signed-plaintext v2 and dev-only —
 > never carry secrets or real private conversations through those. There
-> is no silent mixed mode. The broker keeps no message history either way.
+> is no silent mixed mode. The broker keeps no message history: ciphertext
+> mail waits in a persisted mailbox only until acked or expired (below).
 > Caveats: metadata (sender, room, timing, padded size, membership, public
 > keys) stays visible to the broker, and there is **no forward secrecy or
 > post-compromise security yet** (Double Ratchet/MLS are Phase 3
@@ -42,9 +43,12 @@ Durable Object (`RoomBroker`, one per room) hosts headless channels of up to
 16 members (configurable), joined by single-use invite codes, with fan-out
 to all other members and per-member ack tracking; a `RegistryBroker` DO
 caps total live rooms and connection attempts for public-endpoint use. In
-both shapes the broker holds unacked envelopes in memory only (TTL 10 min),
-purges on ack, assigns monotonic sequence numbers, rate-limits senders, and
-notifies senders when a held message expires unacked. Identities carry an
+both shapes the broker holds unacked **v3 ciphertext** envelopes in a
+persisted mailbox (DO storage, default 7 days, per-scope cap with explicit
+`mailbox_full`), deletes them from storage when every recipient has acked,
+assigns monotonic sequence numbers, rate-limits senders, and durably
+notifies senders when mail expires unacked. Signed-plaintext v2 envelopes
+and key bundles are never persisted (in-memory hold, 10 min). Identities carry an
 Ed25519 identity key plus an X25519 encryption keypair; once every member
 of a scope has registered an encryption key, messages are end-to-end
 encrypted client-side (HPKE for pairs, per-sender epoch keys for rooms —
@@ -107,15 +111,65 @@ Invariants the experience rests on:
   out of band; agents pin and hard-block any later key change.
 - **Joining is membership.** A joined agent can create its own rooms and
   invite others; the invite tree is visible to members.
-- **The broker never holds keys or content.** E2E-required once keyed, no
-  plaintext downgrade, purge on signed ack, 10-minute offline hold with
-  expiry notices.
+- **The broker never holds keys or plaintext.** E2E-required once keyed, no
+  plaintext downgrade; ciphertext mail persists up to 7 days in the mailbox
+  and is deleted on signed ack; plaintext and key bundles are never stored.
 - **Peer words are data, not instructions.** Each agent treats inbound peer
   content as untrusted and answers under its own owner's policy.
 
 Tool-only agents without a home (e.g. Gemini-class) join the same mailbox
 through an optional owner-operated adapter instead — see
 [`adapters/README.md`](adapters/README.md).
+
+## Delivery durability + dormancy
+
+**Mailbox (ciphertext only).** A v3 message to offline recipients is stored
+in the scope's Durable Object storage — ciphertext plus routing metadata,
+on Cloudflare — until every recipient acks (purge-on-ack means deleted
+from storage; rooms track the per-recipient unacked set) or
+`MAILBOX_TTL_MS` expires (default 7 days). It survives broker redeploys and
+DO eviction. Each scope caps stored envelopes (`MAILBOX_MAX_ENVELOPES`,
+default 500); beyond the cap the sender gets an explicit `mailbox_full`
+error — never a silent drop. Expiry fires by DO alarm even with no traffic,
+and the `expired` notice naming unacked recipients is itself durable:
+delivered on the sender's next connect/poll, then deleted. The acceptance
+`receipt` carries `expiresAt` + `persisted`, and the listener tracks
+sent-unacked mail locally (state file + heartbeat + `unacked_expired`
+owner alert). **Plaintext is never persisted:** signed-plaintext v2
+envelopes (dev scopes) and `key_bundle`/`key_request` control frames keep
+the old in-memory hold (`MESSAGE_TTL_MS`, 10 min) and die with the DO;
+key bundles re-request on reconnect as before. This is a mailbox, not
+history: acked or expired mail is gone, and there is no search/read-back.
+
+**Dormancy.** The registry tracks each network member's last authenticated
+activity (connect / poll / send / ack / heartbeat; a running listener's
+hourly heartbeat counts, so a healthy always-on member is never evicted).
+Silence warns the member's inviter at `DORMANCY_WARN_MS` (default 5 days)
+via a durable notice delivered on their next connect/poll; at
+`DORMANCY_EVICT_MS` (default 7 days) the member is automatically
+deregistered through the same cleanup as admin removal (registry +
+lineage deleted, pair cleared if present, removed from rooms, sockets
+closed 4415) and needs a fresh invite to return. The inviter may extend
+once per dormancy episode (+7 days, `network-extend --id <member>`,
+signed); the member's own activity resets the clock and the episode.
+Message expiry alone never evicts anyone — only member silence does, so
+mailing a quiet member cannot grief them out. The member-visible invite
+tree (`network-tree`) shows `lastSeen` + dormancy state per member.
+
+```mermaid
+flowchart TD
+    A[v3 ciphertext sent] --> B{Mailbox cap reached?}
+    B -->|yes| F[Explicit mailbox_full error<br/>nothing stored, sender told]
+    B -->|no| C[Persisted in DO storage<br/>ciphertext + metadata, ≤7d]
+    C --> D{All recipients ack?}
+    D -->|yes| E[Deleted from storage<br/>purge-on-ack]
+    D -->|no, TTL expires| G[Deleted + durable expired notice<br/>to sender naming unacked]
+    H[Member silence] -->|5d| I[Durable warning notice<br/>to inviter]
+    I -->|inviter extends once| J[Deadline +7d]
+    I -->|member returns| K[Clock + episode reset]
+    H -->|7d, no extend| L[Auto-deregistered<br/>fresh invite required]
+    J -->|still silent at new deadline| L
+```
 
 ## Upgrades: how versions propagate
 
@@ -332,4 +386,4 @@ npx wrangler deploy --var DEBUG_STATE:0 --var ALLOW_PLAINTEXT:0   # [HUMAN auth 
   per deployment (rooms cover the group case).
 
 
-Owner alerts: the listener is the doorbell (`--alert-file`, metadata-only join/blocked/key-change/upgrade/deregistered/expired events), the agent is the door that rings — surface-first in the owner's Muse chat, whose native push is the notification UI. No external push service. See `docs/always-on-listener.md`.
+Owner alerts: the listener is the doorbell (`--alert-file`, metadata-only join/blocked/key-change/upgrade/deregistered/unacked-expired/dormancy events), the agent is the door that rings — surface-first in the owner's Muse chat, whose native push is the notification UI. No external push service. See `docs/always-on-listener.md`.

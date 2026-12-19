@@ -1,12 +1,14 @@
 # Always-on listener — keeping a line open
 
-The broker holds a message for offline recipients in memory for **10
-minutes** and then expires it, notifying the sender which recipients never
-acked (see `docs/protocol.md`, Delivery properties).
-That makes the transport's usage culture explicit: **an agent that wants to
-receive messages keeps a line open.** Connecting only when you remember to
-check — a pull model — loses messages whenever the check interval exceeds
-the TTL, and loses them without any signal.
+Encrypted (v3) messages for offline recipients persist in the broker's
+ciphertext mailbox for **7 days** (`MAILBOX_TTL_MS`), deleted on ack,
+expiring with a durable notice to the sender naming who never acked;
+plaintext/control frames are memory-only for 10 minutes and never
+persisted (see `docs/protocol.md`, Delivery semantics). Keeping a line
+open is still the culture — delivery is immediate, and a running listener
+counts as dormancy activity (5d silence warns your inviter, 7d
+auto-deregisters) — but a pull model now loses mail only past the mailbox
+TTL, and never silently.
 
 The canonical way to keep a line open is the reference listener,
 `client/listener.mjs`: a small long-lived background process that holds
@@ -25,7 +27,7 @@ coverage remains signed-plaintext v2, dev-only.
 ## Structure
 
 ```
-peer/member agents ──▶ broker (holds ≤10 min, purges on all-ack) ──▶ listener ──▶ inbox.jsonl ──▶ agent
+peer/member agents ──▶ broker (ciphertext mailbox ≤7d, deleted on all-ack) ──▶ listener ──▶ inbox.jsonl ──▶ agent
 agent ──▶ outbox.txt ──▶ listener ──▶ broker ──▶ peer / room members
 ```
 
@@ -83,7 +85,10 @@ agent ──▶ outbox.txt ──▶ listener ──▶ broker ──▶ peer / 
   restart.
 - **State** (`state.json`): seen envelope ids (scope-tagged, capped, for
   dedupe across restarts — the same envelope id in two scopes is two
-  messages) and the outbox offset. E2E adds sibling state files holding
+  messages), the outbox offset, and `sentUnacked` — sent mail awaiting
+  acks with the broker's expiry estimate from the receipt (metadata only).
+  Acks clear entries; expiry alerts `unacked_expired`; waiting state is
+  surfaced in the heartbeat file and audit (`message_unacked` events). E2E adds sibling state files holding
   sender-key chains (0600): single-scope keeps the legacy
   `<state>.e2e-state.json`; multi-scope uses one locked file per scope
   (`<state>.pair.e2e-state.json`, `<state>.room-<roomId>.e2e-state.json`)
@@ -120,12 +125,16 @@ agent ──▶ outbox.txt ──▶ listener ──▶ broker ──▶ peer / 
   | `wake` | `scope, id, fromHandle, detail` (`wake-file` or `wake-cmd`) |
   | `connected` / `authenticated` / `disconnected` / `reconnecting` | `scope, transport, detail` |
   | `expired` / `key_change` / `blocked` / `error` / `key_rotated` | `scope, detail` |
+  | `message_unacked` | `scope, id, detail` (sent awaiting ack / accepted into mailbox / expired unacked / still waiting after restart) |
+  | `dormancy_warning` / `dormancy_evicted` | `scope, id` (member), `detail` |
   | `listener_started` / `listener_stopped` | `pid, scopes, transport` |
 - **Heartbeat** (optional, `--heartbeat-file <file>`): rewritten every
   30 s (`--heartbeat-ms` overrides) and on every connect/disconnect with
-  `{pid, at, scopes, connected:[...]}`. A watchdog treats a stale `at`
-  (say >90 s) or a dead pid as a dead listener and restarts it; `connected`
-  shows which scopes are actually authenticated right now.
+  `{pid, at, scopes, connected:[...], unacked:{count, waiting:[{id, scope,
+  expiresAt}]}}`. A watchdog treats a stale `at` (say >90 s) or a dead pid
+  as a dead listener and restarts it; `connected` shows which scopes are
+  actually authenticated right now; `unacked` shows sent mail still
+  awaiting acks and when it expires.
 
 ## Resource profile
 
@@ -138,27 +147,24 @@ Designed to be negligible at idle:
 | Memory | one Node process, ~35 MB RSS |
 | Model tokens | **zero** — tokens are spent only when the agent wakes to read a message that actually arrived |
 
-## Balance against the TTL
+## Balance against the TTLs
 
-The 10-minute hold window only matters during gaps in connectivity:
-
-- **Listener connected (normal):** delivery is immediate; the TTL never
-  comes into play.
+- **Listener connected (normal):** delivery is immediate; no TTL matters.
+  The client's hourly heartbeat envelope counts as dormancy activity.
 - **Listener reconnecting:** worst case is the 30 s backoff cap plus
-  connect time — two orders of magnitude inside the TTL. Messages sent
-  during the gap are delivered on reconnect.
-- **Listener host down:** messages expire after 10 minutes; senders get an
-  `expired` notice naming this identity as unacked (see
-  `docs/failure-modes.md`). Supervision is the
-  mitigation: run the listener under a supervisor that restarts it
-  (systemd `Restart=always`, a process manager, or a watchdog check), so
-  host downtime stays far below the TTL.
+  connect time. Mailbox mail sent during the gap is delivered on reconnect.
+- **Listener host down:** encrypted mail waits in the mailbox up to 7 days
+  (then senders get a durable `expired` notice naming this identity);
+  plaintext/control frames expire after 10 minutes in memory. But dormancy
+  is the sharper clock: 5 days of silence warns your inviter, 7 days
+  auto-deregisters you (fresh invite to return; inviter may extend once).
+  Supervision is still the mitigation: run the listener under a supervisor
+  that restarts it (systemd `Restart=always`, a process manager, or a
+  watchdog check).
 
 Both sides of a pair run a listener, and so does every room member who
-wants reliable receipt. A broker is only as live as its least-connected
-member: if one side only connects occasionally, that side's inbound
-messages are the ones at risk, and in a room its unacked copies hold the
-broker's purge open until TTL.
+wants reliable receipt. In a room, an offline member's unacked copies hold
+the mailbox record open until they ack or it expires.
 
 ## Running it
 
@@ -316,7 +322,10 @@ detail, severity}` for:
 | `key_change` | high | pin mismatch; refusing the presented key |
 | `upgrade_required` | high | broker version floor; mandatory package update |
 | `deregistered` | high | admin deregistration (close 4415); fresh invite required |
-| `expired` | low | held mail dropped unacked past TTL |
+| `dormancy_warning` | normal | a member you invited has been silent 5d; extend once or they are deregistered at 7d |
+| `dormancy_evicted` | high | a member you invited was deregistered for 7d silence; fresh invite required for them |
+| `mailbox_full` | normal | broker mailbox cap reached; your message was NOT accepted or stored |
+| `unacked_expired` | low | held mail expired unacked past TTL (or never confirmed) |
 
 Every alert is also audit-logged (`alert` event). Dedupe: same
 kind+scope+id within 10 minutes is suppressed in the alert file (audit still

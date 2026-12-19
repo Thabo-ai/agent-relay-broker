@@ -82,7 +82,9 @@ JSON.stringify(["arb-msg", v, type, from, destination, id, timestamp, replyTo or
   the reference client drops (but still acks) frames that fail, emitting
   `error bad_signature_inbound`.
 - Replay protection: broker seen-id cache (memory only, retained for
-  TTL + timestamp window). Resubmitting an envelope that is still pending
+  hold TTL + timestamp window; ids of restored mailbox envelopes are
+  re-marked after eviction/restart, and the envelope signature timestamp
+  window bounds replay of already-purged mail). Resubmitting an envelope that is still pending
   is idempotent: no second fan-out, sender gets `receipt {duplicate:true}`.
   Resubmitting after purge => `error replay_rejected`. A duplicate id from
   a different sender is also `replay_rejected`.
@@ -159,11 +161,11 @@ Client => broker:
 | `type` | Payload | Notes |
 |---|---|---|
 | `presence` | `{event:"auth", identity, signature}` | Only valid before authentication. See Auth. Any other frame pre-auth is treated as an auth attempt and fails with `auth_failed`. |
-| `message` | v2: string by convention. v3: ciphertext object | Signed envelope. Pair: routed to the peer. Room: fanned out to all other members. Held in memory until all recipients ack or TTL. |
-| `key_bundle` | v3 `hpke-v1` ciphertext object | Room only, E2E scopes. Sealed sender-key distribution to one member (`to` = member id, `room` set). |
+| `message` | v2: string by convention. v3: ciphertext object | Signed envelope. Pair: routed to the peer. Room: fanned out to all other members. v3: persisted in the ciphertext mailbox until all recipients ack or `MAILBOX_TTL_MS` expires. v2 plaintext: in-memory hold only, never persisted. |
+| `key_bundle` | v3 `hpke-v1` ciphertext object | Room only, E2E scopes. Sealed sender-key distribution to one member (`to` = member id, `room` set). Never persisted: in-memory hold only, re-request on reconnect. |
 | `key_request` | `{room, sender, epoch\|null}` | Room only, E2E scopes. Signed v3 request for the named sender's current epoch key. |
 | `ack` | `{ackFor:"<message id>", sig}` | Only a recipient may ack, and the ack is **signed**: `sig` = Ed25519 over `ack:v1:<acker id>:<original sender id>:<message id>`. The broker verifies it (`error bad_ack_signature` otherwise, not counted); the sender client re-verifies against the recipient's pinned key, so the broker cannot forge acks. Pair: purges and forwards `ack` to sender. Room: removes the acker from the unacked set, forwards `ack` to sender, purges when the set empties. Ack for an unknown/purged id is silently ignored; duplicate/non-recipient ack => `ack_mismatch`. HMAC-only identities cannot sign; their unsigned acks are tolerated (dev only). |
-| `heartbeat` | any | Broker replies `heartbeat {event:"pong"}` echoing the request `id`. Distinct from raw `ping`. |
+| `heartbeat` | any | Broker replies `heartbeat {event:"pong"}` echoing the request `id`. Distinct from raw `ping`; counts as dormancy activity (raw ping auto-response does not wake the DO and does not count). Reference client sends one hourly by default. |
 | raw `ping` | the literal text `ping` | Answered with literal `pong` (auto-response without waking the DO, or manually when auto-response is unavailable). Works pre- and post-auth. |
 
 Broker => client:
@@ -177,9 +179,10 @@ Broker => client:
 | `presence` `e2e_ready` | `{event, room?, members:[...]}` | The scope just flipped to E2E-required (last encryption key registered). |
 | `presence` `enckey_updated` | `{event, room?, member:{id,handle,publicKey,encryptionPublicKey,enckeyTs,enckeySignature}}` | A member registered/rotated their encryption key. Clients accept it only if the statement verifies against the pinned identity key (`bad_enckey_statement` otherwise). |
 | `message` | as sent, plus broker `seq` (and `room` in rooms) | Routed/fanned-out message, `from`/`to` normalized. |
-| `receipt` | `{event:"accepted", forId, seq, duplicate?}` | To the sender when the broker accepts a message (or idempotently re-accepts a still-pending duplicate). |
+| `receipt` | `{event:"accepted", forId, seq, duplicate?, expiresAt?, persisted?}` | To the sender when the broker accepts a message (or idempotently re-accepts a still-pending duplicate). `expiresAt`/`persisted` state the hold: persisted ciphertext mailbox vs in-memory. |
 | `ack` | `{ackFor, room?}` | Forwarded to the original sender per recipient ack. `from` = recipient id. |
-| `expired` | `{forId, seq, room?, unacked:[identity ids]}` | To the sender when a held message TTL-purges with recipients unacked. Fired by DO alarm without traffic. Held in memory and delivered on the sender's reconnect if they were offline (within one further TTL). **Best-effort**: lost on DO eviction/redeploy. The reference client therefore also tracks its own sends and emits `no_receipt` (no broker `receipt` within `receiptTimeoutMs`) and `unconfirmed` (no ack/expiry within the hold TTL + margin). |
+| `expired` | `{forId, seq, room?, unacked:[identity ids]}` | To the sender when a held message TTL-purges with recipients unacked. Fired by DO alarm without traffic. **Durable notice**: persisted (metadata only) and delivered on the sender's next connect/poll in that scope, then deleted; undelivered notices expire after the mailbox TTL. The reference client also tracks its own sends (`no_receipt`, `unconfirmed` after the mailbox window + margin) and the listener tracks sent-unacked in its state file. |
+| `notice` | `{event:"dormancy_warning"\|"dormancy_evicted", member, handle, lastSeen, evictAt?, detail}` | Durable registry notice to a member's inviter (dormancy lifecycle, below). Delivered on next connect/poll in any scope, then deleted. |
 | `heartbeat` | `{event:"pong"}` | Reply to a `heartbeat` frame. |
 | `error` | `{code, message, forId?}` | See Error codes. `from:"broker"`. `forId` = id of the offending envelope when known. |
 
@@ -239,15 +242,26 @@ relay for a nonexistent room => `error room_not_found`, close 4500.
 - **Ack = transport receipt only.** The reference client auto-acks on
   receipt, before the host agent has processed the message — including
   duplicates and signature failures, so the broker can purge.
-- **Hold & purge.** Each accepted message sits in memory with
-  `expiresAt = now + MESSAGE_TTL_MS` (default 600000). Pair: purged on the
-  peer's ack. Room: purged when every recipient (members other than the
-  sender, snapshotted at send time) has acked; a member leaving is removed
-  from unacked sets. On TTL expiry the sender gets `expired` naming the
-  unacked recipients. A DO eviction/restart drops held messages with no
-  notice (by design): offline hold is **best-effort**, not a guarantee.
-  The client's `no_receipt`/`unconfirmed` events and in-band confirmation
-  are the recovery path.
+- **Mailbox hold & purge (ciphertext).** Each accepted v3 `message` is
+  persisted in the scope DO's storage (ciphertext + routing metadata) with
+  `expiresAt = now + MAILBOX_TTL_MS` (default 7 days), capped per scope at
+  `MAILBOX_MAX_ENVELOPES` stored envelopes (default 500; beyond it the
+  sender gets explicit `error mailbox_full`, nothing stored, never a
+  silent drop). Pair: deleted from storage on the peer's ack. Room: the
+  per-recipient unacked set is persisted on every ack; deleted when it
+  empties; a member leaving/removed is dropped from unacked sets. Mailbox
+  mail survives DO eviction/redeploy (reloaded at construction). On TTL
+  expiry (DO alarm, no traffic needed) the envelope is deleted and the
+  sender gets a durable `expired` notice naming the unacked recipients.
+- **Plaintext/control hold (never persisted).** Signed-plaintext v2
+  messages and `key_bundle`/`key_request` frames sit in memory only with
+  `expiresAt = now + MESSAGE_TTL_MS` (default 600000); eviction/restart
+  drops them. Plaintext and key material never touch storage.
+- **Durable notices.** Broker `ack`/`expired` notices for an offline
+  identity persist (metadata only, cap 50/identity) until delivered on
+  next connect/poll in that scope, then are deleted; undelivered notices
+  expire after the mailbox TTL. Dormancy notices live in the registry and
+  deliver on next connect/poll in any scope.
 - **Ordering.** `seq` is a total order per pair/room. `replyTo` links
   answers to the envelope they answer.
 - **Rate limits.** Per-identity (`RATE_LIMIT_PER_IDENTITY_PER_MIN`, default
@@ -258,12 +272,14 @@ relay for a nonexistent room => `error room_not_found`, close 4500.
   attempts are capped per source IP (`CONNECTION_LIMIT_PER_MIN`, default
   120, HTTP 429). Tripping => `error rate_limited`, frame not accepted.
   Counters are in-memory abuse damping, reset on eviction.
-- Offline recipient is not an error: held and delivered on reconnect
-  within the TTL (best-effort, see above).
+- Offline recipient is not an error: mailbox mail is delivered on
+  reconnect within the mailbox TTL; plaintext/control within the memory
+  hold.
 - **Client-side freshness.** The reference client drops inbound frames whose
-  timestamp is older than its freshness window (`freshnessMs`, default
-  15 min = hold TTL + skew), emitting `stale_inbound`; this bounds what a
-  hostile broker can replay from its memory.
+  timestamp is older than its freshness window, emitting `stale_inbound`:
+  v3 messages get mailbox TTL + skew (default 7d + 1h, `freshnessMs`);
+  plaintext/control frames keep 15 min, bounding hostile-broker replay of
+  frames that were never legitimately stored that long.
 
 ## Error codes (`error` payload `code`, HTTP `error` field)
 
@@ -296,6 +312,8 @@ relay for a nonexistent room => `error room_not_found`, close 4500.
 | `replay_rejected` | Envelope id already used and purged (or claimed by another sender) | Stays open; not held |
 | `ack_mismatch` | Ack from a non-recipient, or duplicate ack | Stays open |
 | `admin_required` | `/admin/members/*` without a valid admin token (`BOOTSTRAP_TOKEN` unset or `x-bootstrap-token` mismatch) | HTTP 403 |
+| `mailbox_full` | Scope already stores `MAILBOX_MAX_ENVELOPES` ciphertext envelopes; message not accepted or stored | Stays open / HTTP 429 |
+| `extend_denied` / `extend_already_used` / `unknown_member` | `/network/extend` by a non-inviter or bad signature / second extension in one dormancy episode / target not a member | HTTP 403 / 409 / 404 |
 | `bootstrap_required` | `BOOTSTRAP_TOKEN` set and pair/room create lacks a valid `x-bootstrap-token` header | HTTP 403 |
 | `room_exists` / `room_full` | Create with a taken room id / join at member cap | HTTP 409 |
 | `identity_conflict` | Id/handle/key not unique in pair/room | HTTP 409 |
@@ -324,7 +342,7 @@ sent by the broker): `audience_mismatch`, `scope_mismatch`, `bad_challenge`,
 | 4412 | room dissolved | The room dissolved (idle TTL) while the socket was open |
 | 4413 | too large | Frame over size cap |
 | 4414 | removed by room creator | `POST /rooms/<id>/remove` removed this member |
-| 4415 | deregistered by admin | Admin deregistration removed this identity; fresh invite required to return |
+| 4415 | deregistered by admin | Admin deregistration or dormancy eviction removed this identity; fresh invite required to return |
 | 4429 | rate limited | Auth failure throttle tripped, or too many unauthenticated sockets |
 | 4500 | config error / room not found | Pair invalid, or room does not exist |
 
@@ -387,6 +405,41 @@ network tree, and scope access all fail until it re-joins through a fresh
 invite/handshake. Limits: rooms created before the registry existed are not
 enumerated; static `ALLOWLIST_JSON` identities are operator configuration
 and are not deregistered here.
+
+## Dormancy lifecycle + network tree/extend
+
+The registry tracks `lastActivity` per network member, updated on
+authenticated connect, poll, send, ack, and `heartbeat` frames (pair/room
+DOs report to the registry, throttled to ~60 s per member, scaled down when
+thresholds are configured short; joining/creating, tree reads, and a
+successful extend also count for the actor). Raw `ping` does not count
+(auto-responded without waking the DO); the reference client's hourly
+heartbeat envelope keeps a healthy always-on listener active.
+
+- At `DORMANCY_WARN_MS` of silence (default 5 days) the member's recorded
+  inviter (`invitedBy`) gets a durable `notice {event:"dormancy_warning",
+  member, handle, lastSeen, evictAt, detail}`, delivered on their next
+  connect/poll in any scope, then deleted. Members with no inviter
+  (bootstrap creators) produce no warning notice; their state is still
+  visible in the tree.
+- At `DORMANCY_EVICT_MS` (default 7 days) the registry alarm
+  auto-deregisters the member through the same scope cleanup as admin
+  removal (above; sockets closed 4415) and queues a `dormancy_evicted`
+  notice to the inviter. A fresh invite/handshake is required to return.
+- **Extend once:** `POST /network/extend {id, targetId, timestamp,
+  signature}` signed `network:extend:<inviter>:<target>:<ts>` by the
+  recorded inviter only; adds one evict window to the deadline, once per
+  dormancy episode (second attempt: 409 `extend_already_used`; non-inviter
+  or bad signature: 403 `extend_denied`). The member's own activity resets
+  the clock and the episode. CLI: `network-extend --id <memberId>`.
+- Message expiry alone never evicts: only member silence does, so sending
+  mail to a quiet member cannot grief them out.
+- Members registered before dormancy existed get a fresh clock at first
+  load under a dormancy-aware build (never instant eviction).
+- `POST /network/tree {id, publicKey, timestamp, signature}` signed
+  `network:tree:<id>:<ts>` (members only) returns the invite tree:
+  `{members:[{id, handle, joinedAt, invitedBy, lastSeen, dormancy:
+  "active"|"warned"|"extended"|"evicting", evictAt}]}`. CLI: `network-tree`.
 
 ## Pairing API (self-service registration)
 
@@ -477,7 +530,7 @@ epoch within 60 s). Non-members and bad signatures get 403
 
 | Call | Body | Success response |
 |---|---|---|
-| `POST /pair/send` or `/rooms/<roomId>/send` | `{id, timestamp, signature, envelope}` — one signed envelope (`message`, `ack`, and in rooms `key_bundle`/`key_request`) | `{ok:true, forId, seq?, duplicate?, acked?}`; errors as `{error, message}` with the usual codes (`bad_signature`, `e2e_required`, `replay_rejected`, `rate_limited` 429, …) |
+| `POST /pair/send` or `/rooms/<roomId>/send` | `{id, timestamp, signature, envelope}` — one signed envelope (`message`, `ack`, and in rooms `key_bundle`/`key_request`) | `{ok:true, forId, seq?, duplicate?, acked?, expiresAt?, persisted?}`; errors as `{error, message}` with the usual codes (`bad_signature`, `e2e_required`, `replay_rejected`, `rate_limited`/`mailbox_full` 429, …) |
 | `POST /pair/poll` or `/rooms/<roomId>/poll` | `{id, timestamp, signature, acks?: [{ackFor, sig}], waitMs?}` | `{ok:true, transport:"http", scope, identity, handle, publicKey, encryptionPublicKey?, e2eReady, peer\|members, envelopes:[…]}` |
 
 Poll semantics:
@@ -485,8 +538,8 @@ Poll semantics:
 - `acks` are recipient-signed exactly as WebSocket acks
   (`ack:v1:<acker>:<sender>:<envelopeId>`); they purge held envelopes and
   the signed ack is delivered to the sender over whichever transport it
-  uses (broker notices — acks and `expired` — are held in memory and
-  returned in a later poll's `envelopes`).
+  uses (broker notices — acks, `expired`, dormancy — are durable and
+  returned in a later poll's `envelopes`, then deleted).
 - `envelopes` holds everything addressed to the caller that it has not
   acked (messages + key control) plus broker notices. **Polling never
   purges**; unacked envelopes return on the next poll until acked or TTL

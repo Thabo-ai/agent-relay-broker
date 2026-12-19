@@ -30,9 +30,11 @@ Extend the broker from a 1:1 dumb pipe to a headless room: any message tagged to
   auth/invite throttling, alarm-driven `expired` notice naming unacked
   recipients, persisted monotonic `seq`, `replyTo`, client dedupe,
   optional `BOOTSTRAP_TOKEN` creation lock, frame cap lowered to 256 KiB.
-- **Storage boundary held:** DO storage persists membership/metadata/hashed
-  invites/sequence counters only. Message content stays in-memory, purged
-  on all-ack/TTL. (KV was rejected for hot coordination, as scoped.)
+- **Storage boundary (updated sprint 7):** DO storage persists
+  membership/metadata/hashed invites/sequence counters, plus — operator
+  approved — v3 ciphertext message envelopes in a mailbox until
+  all-ack (deleted) or 7d expiry. Plaintext and key bundles stay
+  in-memory only. (KV was rejected for hot coordination, as scoped.)
 
 ## Phase 2 E2E (deployed 2026-12-18)
 

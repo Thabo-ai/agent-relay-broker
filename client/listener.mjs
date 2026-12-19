@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // Always-on listener for the relay broker (E2E when the scope is E2E-ready).
 //
-// The broker's model: messages to an offline peer are held in memory for a
-// short TTL (10 min) and then dropped. The supported way to use this
-// transport is therefore to keep a line open: run this listener as a
-// long-lived background process so your agent is always ready to receive.
-// While it is connected, delivery is immediate and the TTL never matters;
-// the TTL only covers reconnect gaps, and the client's reconnect backoff
-// caps at 30 s, far inside the window.
+// The broker's model: v3 ciphertext messages to offline recipients persist
+// in a broker mailbox (default 7 days, purge-on-ack = deleted from storage,
+// explicit mailbox_full at the per-scope cap); plaintext/control frames are
+// in-memory only (10 min) and never persisted. Keeping this listener running
+// still gives immediate delivery and counts as dormancy activity (members
+// silent 5d warn their inviter, 7d auto-deregisters); the mailbox covers
+// offline gaps up to its TTL. Sent-but-unacked mail is tracked in the state
+// file (sentUnacked, with the broker's expiry estimate from the receipt),
+// surfaced in the heartbeat file, cleared by acks, and alerted as
+// unacked_expired if the broker reports expiry.
 //
 // One process can hold many scopes: the pair plus any number of rooms
 // (--scopes pair,room:<roomId>[,room:<id>...]). One inbox (every record
@@ -35,7 +38,8 @@
 //                    yourself the offset resets. Only complete
 //                    (newline-terminated) lines are sent.
 //   --state <file>   JSON state: seen envelope ids (dedupe, scope-tagged),
-//                    outbox offset. E2E sender-key state persists beside it:
+//                    outbox offset, sentUnacked (sent mail awaiting acks,
+//                    with expiry estimates). E2E sender-key state beside it:
 //                    single-scope keeps the legacy <state>.e2e-state.json;
 //                    multi-scope uses <state>.pair.e2e-state.json and
 //                    <state>.room-<roomId>.e2e-state.json (each locked: one
@@ -55,7 +59,8 @@
 //                    append-only JSONL, metadata only (no message bodies):
 //                    {at, kind, scope, id, handle, detail, severity} for
 //                    member_joined, key_change, blocked (unverified member),
-//                    upgrade_required, expired (low), deregistered. The
+//                    upgrade_required, unacked_expired (low), mailbox_full,
+//                    dormancy_warning, dormancy_evicted, deregistered. The
 //                    listener is the doorbell; the agent is the door that
 //                    rings — surface-first to the owner (native Muse push
 //                    via the agent's message), may add context, may not
@@ -65,8 +70,10 @@
 //                    baseline, not joins.
 //   --heartbeat-file <f>
 //                    optional file rewritten every 30 s (and at startup)
-//                    with {pid, at, scopes, connected:[...]} so a watchdog
-//                    can tell alive from dead. --heartbeat-ms overrides.
+//                    with {pid, at, scopes, connected:[...], unacked:{count,
+//                    waiting:[{id,scope,expiresAt}]}} so a watchdog can tell
+//                    alive from dead and see mail still awaiting acks.
+//                    --heartbeat-ms overrides.
 //   --log <file>     append-only audit log (default <state>.audit.jsonl),
 //                    created 0600, never truncated/rewritten by the listener:
 //                    one JSON line per comms event (message_received/sent
@@ -171,13 +178,36 @@ function e2eStateFileFor(scope) {
 const identity = JSON.parse(fs.readFileSync(keyFile, "utf8"));
 
 // --- state: seen ids (dedupe) + outbox offset -------------------------------
-let state = { seen: [], outboxOffset: 0 };
+let state = { seen: [], outboxOffset: 0, sentUnacked: {} };
 try { state = { ...state, ...JSON.parse(fs.readFileSync(stateFile, "utf8")) }; } catch { /* fresh */ }
+if (!state.sentUnacked || typeof state.sentUnacked !== "object") state.sentUnacked = {};
 const seen = new Set(state.seen);
 function saveState() {
-  // Cap the seen list; ids only need to cover the broker's redelivery window.
+  // Cap the seen list; ids only need to cover the broker's redelivery window
+  // (mailbox TTL for ciphertext). Sent-unacked is capped likewise.
   const arr = [...seen].slice(-1000);
-  writeFileAtomic(stateFile, JSON.stringify({ seen: arr, outboxOffset: state.outboxOffset }) + "\n");
+  const unackedEntries = Object.entries(state.sentUnacked).slice(-500);
+  state.sentUnacked = Object.fromEntries(unackedEntries);
+  writeFileAtomic(stateFile, JSON.stringify({ seen: arr, outboxOffset: state.outboxOffset, sentUnacked: state.sentUnacked }) + "\n");
+}
+
+// --- sent-unacked tracking ----------------------------------------------------
+// Every outbox send is recorded until all expected recipients ack (receipt
+// names them + the broker expiry estimate) or the broker reports expiry.
+// Waiting state surfaces in the heartbeat file and audit (message_unacked);
+// expiry alerts the owner (unacked_expired). Metadata only, no bodies.
+const MAILBOX_ESTIMATE_MS = 7 * 24 * 3600 * 1000;
+function trackSent(scope, id, to) {
+  state.sentUnacked[id] = {
+    scope: scope.tag, to: to ?? null, sentAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + MAILBOX_ESTIMATE_MS).toISOString(),
+    persisted: null, expectedAcks: null, acks: [],
+  };
+  saveState();
+  audit("message_unacked", { scope: scope.tag, id, detail: `sent, awaiting ack; mailbox expiry estimate ${state.sentUnacked[id].expiresAt}` });
+}
+function clearUnacked(id) {
+  if (state.sentUnacked[id]) { delete state.sentUnacked[id]; saveState(); }
 }
 ensurePrivateFile(inboxFile);
 ensurePrivateFile(outboxFile);
@@ -211,7 +241,8 @@ ensurePrivateFile(alertFile);
 // Deterministic, metadata-only. Severity: key_change/deregistered/upgrade
 // high, member_joined/blocked normal, expired low.
 const ALERT_SEVERITY = { key_change: "high", deregistered: "high", upgrade_required: "high",
-  member_joined: "normal", blocked: "normal", expired: "low" };
+  dormancy_evicted: "high", member_joined: "normal", blocked: "normal",
+  dormancy_warning: "normal", mailbox_full: "normal", unacked_expired: "low" };
 const alertSeen = new Map(); // kind|scope|id -> last alert ms (10-min dedupe)
 function alert(kind, scope, fields = {}) {
   const id = fields.id ?? null;
@@ -298,6 +329,13 @@ function wireClient(entry) {
     }
     audit(code === "pin_mismatch" ? "key_change" : "error",
       { scope: scope.tag, transport, detail: `${code}: ${e.payload?.message ?? ""}`.slice(0, 500) });
+    if (code === "mailbox_full") {
+      // Explicit capacity refusal: the message was NOT accepted or stored.
+      clearUnacked(e.payload?.forId ?? "");
+      alert("mailbox_full", scope, { id: e.payload?.forId ?? null,
+        detail: `broker mailbox full; message not accepted: ${e.payload?.message ?? ""}`.slice(0, 300) });
+      inboxEvent(scope, "mailbox_full", { forId: e.payload?.forId ?? null, message: e.payload?.message ?? "" });
+    }
     // Integrity/trust errors are surfaced to the agent through the inbox too.
     if (["pin_mismatch", "bad_enckey_statement", "enckey_rollback", "audience_mismatch", "scope_mismatch", "self_key_mismatch",
          "downgrade_claimed", "downgrade_inbound", "replayed_inbound", "stale_inbound", "bad_signature_inbound", "bad_ack_signature", "state_reset"].includes(code)) {
@@ -319,18 +357,57 @@ function wireClient(entry) {
   client.on("unconfirmed", (m) => {
     log(`[${scope.tag}] UNCONFIRMED ${m.id}: no ack from ${m.missing.join(", ")} and no expiry notice; it may have been lost`);
     inboxEvent(scope, "unconfirmed", { id: m.id, missing: m.missing });
+    audit("message_unacked", { scope: scope.tag, id: m.id, detail: `unconfirmed after mailbox window; missing acks: ${m.missing.join(",")}` });
+    alert("unacked_expired", scope, { id: m.id, detail: `sent mail never acked by ${m.missing.join(",")} and no expiry notice arrived` });
+    clearUnacked(m.id);
+  });
+  client.on("receipt", (e) => {
+    const entry = state.sentUnacked[e.payload?.forId ?? ""];
+    if (!entry) return;
+    if (e.payload?.expiresAt) entry.expiresAt = e.payload.expiresAt; // broker's exact expiry
+    if (e.payload?.persisted !== undefined) entry.persisted = e.payload.persisted === true;
+    if (Array.isArray(e.payload?.expectedAcks)) entry.expectedAcks = e.payload.expectedAcks;
+    saveState();
+    audit("message_unacked", { scope: scope.tag, id: e.payload.forId,
+      detail: `broker accepted${entry.persisted ? " into persisted mailbox" : " (in-memory hold)"}; awaiting acks from ${(entry.expectedAcks ?? []).join(",") || "?"}; expires ${entry.expiresAt}` });
+  });
+  client.on("notice", (e) => {
+    // Durable broker notice (dormancy lifecycle). Surface-first to the owner.
+    const ev = e.payload?.event ?? "notice";
+    log(`[${scope.tag}] broker notice: ${ev} — ${e.payload?.detail ?? ""}`);
+    audit(ev, { scope: scope.tag, id: e.payload?.member ?? null, detail: e.payload?.detail ?? ev });
+    inboxEvent(scope, ev, { member: e.payload?.member ?? null, handle: e.payload?.handle ?? null,
+      lastSeen: e.payload?.lastSeen ?? null, evictAt: e.payload?.evictAt ?? null, detail: e.payload?.detail ?? "" });
+    if (ev === "dormancy_warning" || ev === "dormancy_evicted") {
+      alert(ev, scope, { id: e.payload?.member ?? null, handle: e.payload?.handle ?? null,
+        detail: e.payload?.detail ?? ev });
+    }
   });
   client.on("trust_updated", () => log(`[${scope.tag}] trust store changed; member trust re-evaluated`));
   client.on("socketError", (err) => log(`[${scope.tag}] socket error: ${err.message}`));
   client.on("ack", (e) => {
     log(`[${scope.tag}] ack from ${e.from} for ${e.payload?.ackFor ?? "?"}`);
     audit("ack_received", { scope: scope.tag, ackFor: e.payload?.ackFor ?? null, from: e.from });
+    const entry = state.sentUnacked[e.payload?.ackFor ?? ""];
+    if (entry) {
+      if (!entry.acks.includes(e.from)) entry.acks.push(e.from);
+      const expected = entry.expectedAcks;
+      if (Array.isArray(expected) && expected.length > 0 && expected.every((id) => entry.acks.includes(id))) {
+        clearUnacked(e.payload.ackFor); // all acked: broker purged it from storage
+      } else {
+        saveState();
+      }
+    }
   });
   client.on("ack_sent", (e) => audit("ack_sent", { scope: scope.tag, ackFor: e.ackFor, from: identity.id, to: e.to }));
   client.on("expired", (e) => {
     log(`[${scope.tag}] expired unacked ${e.payload?.forId ?? "?"}; unacked: ${(e.payload?.unacked ?? []).join(", ")}`);
     audit("expired", { scope: scope.tag, detail: `forId ${e.payload?.forId ?? "?"} unacked ${(e.payload?.unacked ?? []).join(",")}` });
-    alert("expired", scope, { id: e.payload?.forId ?? null, detail: `held mail expired unacked: ${(e.payload?.unacked ?? []).join(",")}` });
+    audit("message_unacked", { scope: scope.tag, id: e.payload?.forId ?? null,
+      detail: `mailbox expiry reached unacked: ${(e.payload?.unacked ?? []).join(",")}` });
+    alert("unacked_expired", scope, { id: e.payload?.forId ?? null, detail: `held mail expired unacked: ${(e.payload?.unacked ?? []).join(",")}` });
+    inboxEvent(scope, "unacked_expired", { forId: e.payload?.forId ?? null, unacked: e.payload?.unacked ?? [] });
+    clearUnacked(e.payload?.forId ?? "");
   });
   client.on("presence", (e) => {
     const ev = e.payload?.event ?? "?";
@@ -404,10 +481,14 @@ for (const scope of scopes) {
 function writeHeartbeat() {
   if (!heartbeatFile) return;
   try {
+    const waiting = Object.entries(state.sentUnacked)
+      .map(([id, u]) => ({ id, scope: u.scope, expiresAt: u.expiresAt }))
+      .sort((a, b) => String(a.expiresAt).localeCompare(String(b.expiresAt)));
     writeFileAtomic(heartbeatFile, JSON.stringify({
       pid: process.pid, at: new Date().toISOString(),
       scopes: scopes.map((s) => s.tag),
       connected: entries.filter((e) => e.authenticated).map((e) => e.scope.tag),
+      unacked: { count: waiting.length, waiting: waiting.slice(0, 20) },
     }) + "\n");
   } catch (err) { log(`heartbeat write failed: ${err.message}`); }
 }
@@ -473,6 +554,7 @@ function drainOutbox() {
             audit("key_rotated", { scope: route.entry.scope.tag, detail: "sender key rotated via outbox /rotate" });
           } else {
             const sentId = route.entry.client.sendLine(line);
+            trackSent(route.entry.scope, sentId, route.entry.scope.roomId ? `#${route.entry.scope.roomId}` : line.split(/\s+/)[0]);
             log(`[${route.entry.scope.tag}] sent ${sentId}: ${line.slice(0, 120)}`);
             const roomMatch = /^#(\S+)\s+([\s\S]+)$/.exec(line);
             const handleMatch = /^@(\S+)\s+([\s\S]+)$/.exec(line);
@@ -518,4 +600,7 @@ process.on("SIGINT", shutdown);
 
 log(`listener starting for @${identity.handle} scopes=${scopes.map((s) => s.tag).join(",")} transport=${transport} -> ${brokerHttpBase(baseUrl)}`);
 audit("listener_started", { pid: process.pid, scopes: scopes.map((s) => s.tag), transport, clientVersion });
+for (const [id, u] of Object.entries(state.sentUnacked)) {
+  audit("message_unacked", { scope: u.scope, id, detail: `still awaiting ack from before restart; expiry estimate ${u.expiresAt}` });
+}
 for (const e of entries) e.client.connect();
