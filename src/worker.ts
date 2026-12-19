@@ -46,6 +46,8 @@ export interface Env {
   ROOM_IDLE_TTL_MS?: string;
   /** Max unredeemed room invites outstanding at once (default 5). */
   ROOM_MAX_OUTSTANDING_INVITES?: string;
+  /** Max unredeemed pair invites outstanding at once; they coexist (default 5). */
+  PAIR_MAX_OUTSTANDING_INVITES?: string;
   /** Invite mints per member per minute (default 5). */
   INVITE_MINT_LIMIT_PER_MIN?: string;
   /** pair-create / room-create attempts per source IP per minute (default 10). */
@@ -1061,8 +1063,11 @@ function allowlistValid(list: IdentityConfig[]): boolean {
 }
 
 interface PairInvite {
+  /** Non-secret id for status/revoke targeting (never the code or its hash). */
+  inviteId: string;
   hash: string;
   creator: IdentityConfig;
+  createdAt: number;
   expiresAt: number;
 }
 
@@ -1076,11 +1081,36 @@ interface PairPending {
 export class PairBroker extends BrokerBase {
   private pending = new Map<string, PairPending>();
   private registered: IdentityConfig[] = [];
-  private invite: PairInvite | undefined;
+  /** Outstanding pair invites coexist: minting never silently kills another. */
+  private invites: PairInvite[] = [];
+  private inviteMints = new WindowCounter();
 
   protected async loadRegistry(): Promise<void> {
     this.registered = (await this.ctx.storage.get<IdentityConfig[]>("identities")) ?? [];
-    this.invite = await this.ctx.storage.get<PairInvite>("invite");
+    this.invites = (await this.ctx.storage.get<PairInvite[]>("invites")) ?? [];
+    const legacy = await this.ctx.storage.get<{ hash: string; creator: IdentityConfig; expiresAt: number }>("invite");
+    if (legacy && !this.invites.some((i) => i.hash === legacy.hash)) {
+      this.invites.push({ inviteId: randomB64url(6), hash: legacy.hash, creator: legacy.creator, createdAt: Date.now(), expiresAt: legacy.expiresAt });
+      await this.persistInvites();
+      await this.ctx.storage.delete("invite");
+    }
+  }
+
+  private liveInvites(): PairInvite[] {
+    return this.invites.filter((i) => i.expiresAt > Date.now());
+  }
+
+  private async persistInvites(): Promise<void> {
+    this.invites = this.liveInvites();
+    await this.ctx.storage.put("invites", this.invites);
+  }
+
+  private inviteStatus(): Array<{ inviteId: string; expiresAt: string; creator: { id: string; handle: string } }> {
+    return this.liveInvites().map((i) => ({
+      inviteId: i.inviteId,
+      expiresAt: new Date(i.expiresAt).toISOString(),
+      creator: { id: i.creator.id, handle: i.creator.handle },
+    }));
   }
 
   private inviteTtlMs(): number {
@@ -1095,7 +1125,7 @@ export class PairBroker extends BrokerBase {
 
   private pairState(): "paired" | "pending" | "empty" {
     if (allowlistValid(this.allowlist().list)) return "paired";
-    if (this.invite && this.invite.expiresAt > Date.now()) return "pending";
+    if (this.liveInvites().length > 0) return "pending";
     return "empty";
   }
 
@@ -1157,7 +1187,8 @@ export class PairBroker extends BrokerBase {
   private async handlePairing(request: Request, path: string, host: string): Promise<Response> {
     if (path === "/pair/status") {
       const { list, source } = this.allowlist();
-      return Response.json({ state: this.pairState(), source, e2eReady: this.requiredNow(e2eReady(list)) });
+      const invites = this.inviteStatus();
+      return Response.json({ state: this.pairState(), source, e2eReady: this.requiredNow(e2eReady(list)), outstandingInvites: invites.length, invites });
     }
     if (request.method !== "POST") return jsonError(405, "method_not_allowed", "use POST");
     // Read (and size-cap) the body before any early error return: responding
@@ -1177,6 +1208,7 @@ export class PairBroker extends BrokerBase {
       return jsonError(403, "bootstrap_required", "pair-create requires the bootstrap token");
     }
     if (path === "/pair/create") return this.pairCreate(body);
+    if (path === "/pair/invite/revoke") return this.pairInviteRevoke(body);
     if (path === "/pair/join") return this.pairJoin(body, clientIp(request));
     if (path === "/pair/enckey") return this.pairEnckey(body);
     if (path === "/pair/reset") return this.pairReset(body);
@@ -1185,7 +1217,6 @@ export class PairBroker extends BrokerBase {
 
   private async pairCreate(body: Record<string, unknown>): Promise<Response> {
     if (allowlistValid(this.registered)) return jsonError(409, "already_paired", "broker already has a registered pair; reset it first");
-    if (this.invite && this.invite.expiresAt > Date.now()) return jsonError(409, "invite_pending", "an unexpired invite already exists");
     const who = parseIdentityFields(body);
     if (who instanceof Response) return who;
     if (!who.encryptionPublicKey && !this.allowPlaintext()) {
@@ -1198,13 +1229,27 @@ export class PairBroker extends BrokerBase {
     if (!(await verifyEnckeyRegistration(body, who))) {
       return jsonError(403, "bad_signature", "enckeySignature does not bind the encryption key to the identity key");
     }
+    // Coexistence: outstanding invites stay valid until used, expired, or
+    // explicitly revoked. A different creator cannot mint over a pending pair.
+    const live = this.liveInvites();
+    if (live.length > 0 && (live[0].creator.id !== who.id || live[0].creator.publicKey !== who.publicKey)) {
+      return jsonError(409, "invite_pending", "an unexpired invite from another creator already exists; it stays valid until used, expired, or revoked by its creator");
+    }
+    if (live.length >= envInt(this.env, "PAIR_MAX_OUTSTANDING_INVITES", 5)) {
+      return jsonError(429, "invite_limit", "too many outstanding pair invites; revoke stale ones or wait for expiry");
+    }
+    if (!this.inviteMints.tryAcquire(`mint:${who.id}`, envInt(this.env, "INVITE_MINT_LIMIT_PER_MIN", 5))) {
+      return jsonError(429, "rate_limited", "invite mint rate limit reached; retry later");
+    }
     const code = randomB64url(16);
-    const invite: PairInvite = { hash: bytesToHex(await sha256(enc.encode(code))), creator: who, expiresAt: Date.now() + this.inviteTtlMs() };
-    await this.ctx.storage.put("invite", invite);
-    this.invite = invite;
+    const invite: PairInvite = { inviteId: randomB64url(6), hash: bytesToHex(await sha256(enc.encode(code))), creator: who, createdAt: Date.now(), expiresAt: Date.now() + this.inviteTtlMs() };
+    this.invites = [...live, invite];
+    await this.persistInvites();
     return Response.json({
       code,
+      inviteId: invite.inviteId,
       expiresAt: new Date(invite.expiresAt).toISOString(),
+      outstandingInvites: this.invites.length,
       self: { id: who.id, handle: who.handle, fingerprint: await fingerprintOf(who) },
     });
   }
@@ -1216,9 +1261,10 @@ export class PairBroker extends BrokerBase {
     if (this.inviteFails.count(`pair-join:${claimedId}`) >= failLimit) {
       return jsonError(429, "rate_limited", "too many failed invite attempts; retry later");
     }
-    const invite = this.invite;
     const code = typeof body.code === "string" ? body.code : "";
-    if (!invite || invite.expiresAt <= Date.now() || bytesToHex(await sha256(enc.encode(code))) !== invite.hash) {
+    const codeHash = bytesToHex(await sha256(enc.encode(code)));
+    const invite = this.liveInvites().find((i) => i.hash === codeHash);
+    if (!invite) {
       this.inviteFails.record(`pair-join:${claimedId}`);
       return jsonError(403, "invalid_invite", "no valid invite");
     }
@@ -1240,18 +1286,54 @@ export class PairBroker extends BrokerBase {
       this.inviteFails.record(`pair-join:${claimedId}`);
       return jsonError(403, "bad_signature", "enckeySignature does not bind the encryption key to the identity key");
     }
+    if (allowlistValid(this.registered) || !this.liveInvites().some((i) => i.hash === codeHash)) {
+      return jsonError(403, "invalid_invite", "no valid invite");
+    }
     const pair = [invite.creator, who];
+    const revokedSiblingInvites = this.liveInvites().length - 1;
     await this.ctx.storage.put("identities", pair);
-    await this.ctx.storage.delete("invite");
     this.registered = pair;
-    this.invite = undefined;
+    this.invites = [];
+    await this.persistInvites();
+    await this.ctx.storage.delete("invite");
     await this.syncE2eFlag(e2eReady(pair));
     return Response.json({
       paired: true,
+      outstandingInvites: 0,
+      revokedSiblingInvites,
       e2eReady: this.requiredNow(e2eReady(pair)),
       self: { id: who.id, handle: who.handle, fingerprint: await fingerprintOf(who) },
       peer: { id: invite.creator.id, handle: invite.creator.handle, fingerprint: await fingerprintOf(invite.creator) },
     });
+  }
+
+  /**
+   * Explicit invite revocation (signed by the invite creator): revoke one
+   * outstanding invite by inviteId, or all with {all:true}. Security-rotation
+   * / wrong-recipient path; minting alone never revokes.
+   * Signed `pair:invite-revoke:<id>:<ts>:<inviteId|all>`.
+   */
+  private async pairInviteRevoke(body: Record<string, unknown>): Promise<Response> {
+    const id = typeof body.id === "string" ? body.id : "";
+    const ts = typeof body.timestamp === "number" ? body.timestamp : NaN;
+    const signature = typeof body.signature === "string" ? body.signature : "";
+    const all = body.all === true;
+    const target = typeof body.inviteId === "string" ? body.inviteId : "";
+    if (!all && !target) return jsonError(400, "bad_request", "pass inviteId or all:true");
+    const live = this.liveInvites();
+    const mine = live.filter((i) => i.creator.id === id);
+    if (mine.length === 0 || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > SKEW_MS) {
+      return jsonError(403, "revoke_denied", "no outstanding invite from this creator, or stale timestamp");
+    }
+    if (!(await verifyEd25519(mine[0].creator.publicKey as string, `pair:invite-revoke:${id}:${ts}:${all ? "all" : target}`, signature))) {
+      return jsonError(403, "revoke_denied", "bad signature");
+    }
+    const before = live.length;
+    this.invites = all ? live.filter((i) => i.creator.id !== id) : live.filter((i) => !(i.creator.id === id && i.inviteId === target));
+    const revoked = before - this.invites.length;
+    if (revoked === 0) return jsonError(404, "unknown_invite", "no outstanding invite with that inviteId");
+    await this.persistInvites();
+    return Response.json({ revoked, outstandingInvites: this.invites.length, invites: this.inviteStatus() });
   }
 
   /**
@@ -1265,11 +1347,12 @@ export class PairBroker extends BrokerBase {
     const encryptionPublicKey = body.encryptionPublicKey;
     const signature = typeof body.signature === "string" ? body.signature : "";
     const idx = this.registered.findIndex((i) => i.id === id);
-    const pendingCreator = this.invite?.creator.id === id;
+    const pendingInvite = this.liveInvites().find((i) => i.creator.id === id);
+    const pendingCreator = !!pendingInvite;
     if ((idx < 0 && !pendingCreator) || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > SKEW_MS || !validPublicKey(encryptionPublicKey)) {
       return jsonError(403, "enckey_denied", "unknown identity, stale timestamp, or bad encryption key");
     }
-    const who = idx >= 0 ? this.registered[idx] : (this.invite as PairInvite).creator;
+    const who = idx >= 0 ? this.registered[idx] : (pendingInvite as PairInvite).creator;
     if (!(await verifyEd25519(who.publicKey as string, `enckey:v1:${id}:${ts}:${encryptionPublicKey}`, signature))) {
       return jsonError(403, "bad_signature", "bad signature");
     }
@@ -1281,7 +1364,10 @@ export class PairBroker extends BrokerBase {
     who.enckeyTs = ts;
     who.enckeySig = signature;
     if (idx >= 0) await this.ctx.storage.put("identities", this.registered);
-    else await this.ctx.storage.put("invite", this.invite);
+    else {
+      for (const inv of this.invites) if (inv.creator.id === id) inv.creator = who;
+      await this.persistInvites();
+    }
     const ready = e2eReady(this.registered);
     await this.syncE2eFlag(ready);
     if (ready && !wasReady) {
@@ -1303,7 +1389,7 @@ export class PairBroker extends BrokerBase {
     const id = typeof body.id === "string" ? body.id : "";
     const ts = typeof body.timestamp === "number" ? body.timestamp : NaN;
     const signature = typeof body.signature === "string" ? body.signature : "";
-    const candidates = [...this.registered, ...(this.invite ? [this.invite.creator] : [])];
+    const candidates = [...this.registered, ...this.liveInvites().map((i) => i.creator)];
     const who = candidates.find((i) => i.id === id);
     if (!who || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > SKEW_MS) {
       return jsonError(403, "reset_denied", "unknown identity or stale timestamp");
@@ -1317,10 +1403,10 @@ export class PairBroker extends BrokerBase {
 
   /** Wipe pair registry + held mail, close every socket. Shared by reset/admin. */
   private async clearPair(closeCode: number, closeReason: string): Promise<void> {
-    await this.ctx.storage.delete(["identities", "invite"]);
+    await this.ctx.storage.delete(["identities", "invite", "invites"]);
     await this.clearE2eFlag();
     this.registered = [];
-    this.invite = undefined;
+    this.invites = [];
     this.pending.clear();
     this.lastPoll.clear();
     for (const ws of [...this.sessions.keys()]) {
@@ -1341,7 +1427,7 @@ export class PairBroker extends BrokerBase {
     if (body instanceof Response) return body;
     const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string") : [];
     const all = body.all === true;
-    const present = [...this.registered.map((i) => i.id), ...(this.invite ? [this.invite.creator.id] : [])];
+    const present = [...new Set([...this.registered.map((i) => i.id), ...this.liveInvites().map((i) => i.creator.id)])];
     const hit = all ? present : present.filter((id) => ids.includes(id));
     if (hit.length === 0) return Response.json({ pairCleared: false, removedFromPair: [] });
     await this.clearPair(4415, "deregistered by admin");
@@ -1536,6 +1622,7 @@ interface RoomMeta {
 }
 
 interface RoomInvite {
+  inviteId?: string;
   hash: string;
   createdBy: string;
   expiresAt: number;
@@ -1686,7 +1773,7 @@ export class RoomBroker extends BrokerBase {
       });
     }
     if (url.pathname === "/internal/admin-remove") return this.adminRemove(request);
-    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
+    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (!m) return jsonError(404, "not_found", "unknown room path");
     const [, roomId, action] = m;
     if (action === "status") {
@@ -1698,6 +1785,8 @@ export class RoomBroker extends BrokerBase {
         memberCount: this.members.length,
         maxMembers: this.maxMembers(),
         e2eReady: this.roomRequired(),
+        outstandingInvites: this.invites.filter((i) => i.expiresAt > Date.now()).length,
+        invites: this.invites.filter((i) => i.expiresAt > Date.now()).map((i) => ({ inviteId: i.inviteId ?? null, createdBy: i.createdBy, expiresAt: new Date(i.expiresAt).toISOString() })),
       });
     }
     if (action === "relay") return this.handleRelay(request, roomId);
@@ -1714,6 +1803,7 @@ export class RoomBroker extends BrokerBase {
     if (action === "create") return this.roomCreate(roomId, body);
     if (action === "join") return this.roomJoin(roomId, body, clientIp(request));
     if (action === "invite") return this.roomInvite(roomId, body);
+    if (action === "invite-revoke") return this.roomInviteRevoke(roomId, body);
     if (action === "policy") return this.roomPolicy(roomId, body);
     if (action === "enckey") return this.roomEnckey(roomId, body);
     if (action === "remove") return this.roomRemove(roomId, body);
@@ -1721,7 +1811,7 @@ export class RoomBroker extends BrokerBase {
   }
 
   /** Mint an invite, enforcing the outstanding-invite cap and (for member mints) a per-member rate limit. */
-  private async mintInvite(createdBy: string, enforceRate: boolean): Promise<{ code: string; expiresAt: string } | Response> {
+  private async mintInvite(createdBy: string, enforceRate: boolean): Promise<{ code: string; inviteId: string; expiresAt: string } | Response> {
     this.invites = this.invites.filter((i) => i.expiresAt > Date.now());
     if (this.invites.length >= envInt(this.env, "ROOM_MAX_OUTSTANDING_INVITES", 5)) {
       return jsonError(429, "invite_limit", "too many outstanding invites; wait for them to be redeemed or to expire");
@@ -1730,9 +1820,11 @@ export class RoomBroker extends BrokerBase {
       return jsonError(429, "rate_limited", "invite mint rate limit reached; retry later");
     }
     const code = randomB64url(16);
-    this.invites.push({ hash: bytesToHex(await sha256(enc.encode(code))), createdBy, expiresAt: Date.now() + this.inviteTtlMs() });
+    const inviteId = randomB64url(6);
+    const expiresAt = Date.now() + this.inviteTtlMs();
+    this.invites.push({ inviteId, hash: bytesToHex(await sha256(enc.encode(code))), createdBy, expiresAt });
     await this.ctx.storage.put("invites", this.invites);
-    return { code, expiresAt: new Date(Date.now() + this.inviteTtlMs()).toISOString() };
+    return { code, inviteId, expiresAt: new Date(expiresAt).toISOString() };
   }
 
   private async roomCreate(roomId: string, body: Record<string, unknown>): Promise<Response> {
@@ -1765,6 +1857,7 @@ export class RoomBroker extends BrokerBase {
       roomId,
       ...(name ? { name } : {}),
       code: invite.code,
+      inviteId: invite.inviteId,
       expiresAt: invite.expiresAt,
       self: { id: who.id, handle: who.handle, fingerprint: await fingerprintOf(who) },
       members: this.memberList(),
@@ -1852,7 +1945,32 @@ export class RoomBroker extends BrokerBase {
     const invite = await this.mintInvite(who.id, true);
     if (invite instanceof Response) return invite;
     await this.touch();
-    return Response.json({ roomId, code: invite.code, expiresAt: invite.expiresAt });
+    return Response.json({ roomId, code: invite.code, inviteId: invite.inviteId, expiresAt: invite.expiresAt, outstandingInvites: this.invites.filter((i) => i.expiresAt > Date.now()).length });
+  }
+
+  /**
+   * Explicit room-invite revocation: inviter or room creator, one by
+   * inviteId or all ({all:true}; creator's all covers every outstanding).
+   * Signed `room:invite-revoke:<room>:<id>:<ts>:<inviteId|all>`.
+   */
+  private async roomInviteRevoke(roomId: string, body: Record<string, unknown>): Promise<Response> {
+    const all = body.all === true;
+    const target = typeof body.inviteId === "string" ? body.inviteId : "";
+    if (!all && !target) return jsonError(400, "bad_request", "pass inviteId or all:true");
+    const who = await this.verifyMemberAction(roomId, "invite-revoke", body, `:${all ? "all" : target}`);
+    if (who instanceof Response) return who;
+    const isCreator = this.meta?.createdBy === who.id;
+    const live = this.invites.filter((i) => i.expiresAt > Date.now());
+    const before = live.length;
+    this.invites = live.filter((i) => {
+      if (!(i.createdBy === who.id || isCreator)) return true;
+      return all ? false : i.inviteId !== target;
+    });
+    const revoked = before - this.invites.length;
+    if (revoked === 0) return jsonError(404, "unknown_invite", "no outstanding invite you may revoke with that inviteId");
+    await this.ctx.storage.put("invites", this.invites);
+    await this.touch();
+    return Response.json({ roomId, revoked, outstandingInvites: this.invites.length });
   }
 
   /** Creator admin setting: who may invite. Signed room:policy:<room>:<id>:<ts>:<policy>. */
@@ -2605,7 +2723,7 @@ export default {
       }
       return registryPost(env, "/members/tree", {});
     }
-    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
+    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (roomMatch) {
       if (roomMatch[2] === "relay") {
         if (request.headers.get("Upgrade") !== "websocket") {

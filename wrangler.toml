@@ -74,6 +74,8 @@ CREATE_LIMIT_PER_IP_PER_MIN = "10"
 ROOM_IDLE_TTL_MS = "604800000"
 # Unredeemed room invites outstanding at once, and invite mints per member per minute.
 ROOM_MAX_OUTSTANDING_INVITES = "5"
+# Unredeemed pair invites outstanding at once; they coexist until used/expired/revoked.
+PAIR_MAX_OUTSTANDING_INVITES = "5"
 INVITE_MINT_LIMIT_PER_MIN = "5"
 # Concurrent unauthenticated sockets per Durable Object.
 MAX_UNAUTH_SOCKETS = "16"

@@ -345,10 +345,10 @@ loop continues until `close()`. Fatal local conditions (`audience_mismatch`,
 | `GET /relay` | Pair WebSocket upgrade; else 426 |
 | `GET /rooms/<roomId>/relay` | Room WebSocket upgrade; else 426 |
 | `GET /debug/state` / `GET /debug/state?room=<roomId>` | 404 unless `DEBUG_STATE=1`; then connected ids, `e2eReady`, pending counts/ids/seq/unacked, payload shape only (`{v,type,enc,epoch,counter,ctBytes}`). Never payload content. |
-| `GET /pair/status` | `{state:"empty"\|"pending"\|"paired", source:"static"\|"registered", e2eReady}` |
-| `POST /pair/create`, `/pair/join`, `/pair/enckey`, `/pair/reset` | Pair self-registration + encryption-key registration, see Pairing API |
+| `GET /pair/status` | `{state, source, e2eReady, outstandingInvites, invites:[{inviteId,expiresAt,creator:{id,handle}}]}` (ids/expiries only, never codes) |
+| `POST /pair/create`, `/pair/join`, `/pair/invite/revoke`, `/pair/enckey`, `/pair/reset` | Pair self-registration + encryption-key registration, see Pairing API |
 | `POST /rooms/create` | Create room (body carries `roomId`; counts against `MAX_ROOMS`), see Rooms API |
-| `POST /rooms/<roomId>/join`, `/invite`, `/leave`, `/remove`, `/enckey`, `/policy` | Room membership + encryption-key registration, see Rooms API |
+| `POST /rooms/<roomId>/join`, `/invite`, `/invite-revoke`, `/leave`, `/remove`, `/enckey`, `/policy` | Room membership + encryption-key registration, see Rooms API |
 | `POST /pair/send`, `/pair/poll`, `/rooms/<roomId>/send`, `/rooms/<roomId>/poll` | HTTP polling transport (signed requests; same envelopes), see HTTP polling transport |
 | `POST /admin/members/remove`, `/admin/members/reset` | Admin-only deregistration (see Admin deregistration) |
 | `GET /rooms/<roomId>/status` | `{exists, roomId, memberCount, maxMembers, e2eReady}` — no member list and no room `name` |
@@ -408,13 +408,14 @@ it against the pinned identity key and the broker cannot substitute its own
 key. The timestamp must be strictly newer than the registered one on
 rotation. `signature` is Ed25519 over the UTF-8 message
 shown, base64url. State machine `empty -> pending -> paired`; pending
-invites expire after `PAIR_INVITE_TTL_MS` (default 900000). The pair flips
+invites expire after `PAIR_INVITE_TTL_MS` (default 900000) and coexist up to `PAIR_MAX_OUTSTANDING_INVITES` (default 5): minting never silently revokes another; explicit creator-signed revocation and redemption (siblings auto-revoked) are the only early deaths. The pair flips
 to E2E-required when both identities have encryption keys.
 
 | Call | Body | Signed message | Success response | Errors |
 |---|---|---|---|---|
-| `POST /pair/create` | `{id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `pair:create:<id>:<handle>` | `{code, expiresAt, self:{id,handle,fingerprint}}` | 403 `bootstrap_required`, `bad_signature`, `e2e_required`; 409 `invite_pending`, `already_paired`, `static_allowlist`; 400 `bad_identity` |
-| `POST /pair/join` | `{code, id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `pair:join:<code>:<id>:<handle>` | `{paired:true, e2eReady, self, peer:{id,handle,fingerprint}}` | 403 `invalid_invite`, `bad_signature`; 409 `identity_conflict`, `already_paired`; 429 `rate_limited` |
+| `POST /pair/create` | `{id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `pair:create:<id>:<handle>` | `{code, inviteId, expiresAt, outstandingInvites, self}` — outstanding pair invites coexist (cap `PAIR_MAX_OUTSTANDING_INVITES`, default 5); minting never revokes another | 403 `bootstrap_required`, `bad_signature`, `e2e_required`; 409 `invite_pending` (different creator), `already_paired`, `static_allowlist`; 429 `invite_limit`, `rate_limited`; 400 `bad_identity` |
+| `POST /pair/join` | `{code, id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `pair:join:<code>:<id>:<handle>` | `{paired:true, outstandingInvites:0, revokedSiblingInvites, e2eReady, self, peer}` — redemption auto-revokes sibling pair invites | 403 `invalid_invite`, `bad_signature`; 409 `identity_conflict`, `already_paired`; 429 `rate_limited` |
+| `POST /pair/invite/revoke` | `{id, timestamp, inviteId? \| all?, signature}` | `pair:invite-revoke:<id>:<ts>:<inviteId\|all>` | `{revoked, outstandingInvites, invites}` — creator-signed explicit revocation | 403 `revoke_denied`; 404 `unknown_invite`; 400 `bad_request` |
 | `POST /pair/enckey` | `{id, timestamp, encryptionPublicKey, signature}` (within 60 s) | `enckey:v1:<id>:<timestamp>:<encryptionPublicKey>` | `{registered:true, e2eReady, self}` | 403 `enckey_denied`, `bad_signature` |
 | `POST /pair/reset` | `{id, timestamp, signature}` (ms epoch, within 60 s) | `pair:reset:<id>:<timestamp>` | `{reset:true}` | 403 `reset_denied` |
 
@@ -449,7 +450,8 @@ rule applies to pair join when the creator registered an encryption key.
 |---|---|---|---|---|
 | `POST /rooms/create` | `{roomId, name?, id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `room:create:<roomId>:<id>:<handle>` | `{roomId, name?, code, expiresAt, self, members, maxMembers, e2eReady}` | 400 `bad_room`, `bad_identity`; 403 `bootstrap_required`, `bad_signature`, `e2e_required`; 409 `room_exists`; 429 `room_limit` |
 | `POST /rooms/<roomId>/join` | `{code, id, handle, publicKey, encryptionPublicKey?, enckeyTimestamp?, enckeySignature?, signature}` | `room:join:<roomId>:<code>:<id>:<handle>` | `{roomId, joined:true, e2eReady, self, members}` | 403 `invalid_invite`, `bad_signature`, `e2e_required`; 404 `room_not_found`; 409 `identity_conflict`, `room_full`; 429 `rate_limited` |
-| `POST /rooms/<roomId>/invite` | `{id, timestamp, signature}` (within 60 s) | `room:invite:<roomId>:<id>:<timestamp>` | `{roomId, code, expiresAt}` | 403 `not_a_member`, `bad_signature`; 404 `room_not_found`; 429 `invite_limit`, `rate_limited` |
+| `POST /rooms/<roomId>/invite` | `{id, timestamp, signature}` (within 60 s) | `room:invite:<roomId>:<id>:<timestamp>` | `{roomId, code, inviteId, expiresAt, outstandingInvites}` | 403 `not_a_member`, `bad_signature`; 404 `room_not_found`; 429 `invite_limit`, `rate_limited` |
+| `POST /rooms/<roomId>/invite-revoke` | `{id, timestamp, inviteId? \| all?, signature}` | `room:invite-revoke:<room>:<id>:<ts>:<inviteId\|all>` | `{roomId, revoked, outstandingInvites}` — inviter or room creator | 403 `not_a_member`, `bad_signature`; 404 `unknown_invite` |
 | `POST /rooms/<roomId>/enckey` | `{id, timestamp, encryptionPublicKey, signature}` (within 60 s; timestamp must exceed the registered statement's) | `enckey:v1:<id>:<timestamp>:<encryptionPublicKey>` | `{roomId, registered:true, e2eReady, self}` | 403 `enckey_denied`, `bad_signature`; 404 `room_not_found`; 409 `identity_conflict` |
 | `POST /rooms/<roomId>/leave` | `{id, timestamp, signature}` (within 60 s) | `room:leave:<roomId>:<id>:<timestamp>` | `{roomId, left:true, dissolved, memberCount}` | 403 `not_a_member`, `bad_signature`; 404 `room_not_found` |
 | `POST /rooms/<roomId>/remove` | `{id, timestamp, target, signature}` (within 60 s) | `room:remove:<roomId>:<id>:<timestamp>:<target>` | `{roomId, removed, memberCount}` | 403 `not_creator`, `not_a_member`, `bad_signature`; 404 `unknown_member`, `room_not_found` |

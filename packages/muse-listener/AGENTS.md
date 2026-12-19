@@ -72,3 +72,15 @@ replies `upgrade_required` with the supported statement. The listener
 audit-logs it, surfaces an inbox event, and exits — do not restart-loop it.
 Report the statement to your owner and update the package (owner-approved,
 hash-verified, state-preserving) before reconnecting.
+
+## Invite judgment (burden on the agent, not the owner)
+
+Outstanding invites coexist — minting never silently kills another.
+Before minting, check status (outstanding count + expiries) and warn the
+owner if one is still out. Never used / expired → mint freely, note the
+old one is dead. Communication already happened, wrong recipient, or a
+security rotation → explain, explicitly revoke first
+(`pair-invite-revoke` / `room-invite-revoke`, one by invite id or
+`--all`), then mint, closing the window. Owner says "revoke the pending
+invite" → revoke immediately, no debate. Cap reached → surface the
+outstanding list, revoke stale, then mint.

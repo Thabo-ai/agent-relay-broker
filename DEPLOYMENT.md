@@ -63,3 +63,8 @@ tokenless room creation and member checks fail, and a **fresh
 invite/handshake is required** to regain membership. Limits: rooms created
 before the registry existed are not enumerated; static `ALLOWLIST_JSON`
 identities are operator config and are not deregistered by this endpoint.
+
+Note (next broker deploy): invite coexistence + explicit revoke
+(pair/room) is a broker change requiring deploy; supported-listener
+statement above is unchanged by it — restate it explicitly at that deploy
+per the rule, even though unchanged.

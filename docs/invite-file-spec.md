@@ -98,3 +98,16 @@ traffic until keys rotate.
 ## Verification format (canonical)
 
 The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The console words + digits safety code is a human-friendly presentation of the same fingerprint for reading aloud; when the two ever disagree, the colon-hex fingerprint wins. For a first trial, compare colon-hex fingerprints out-of-band.
+
+## Coexistence and revocation
+
+Outstanding invites coexist: minting a new invite file never invalidates
+an earlier unexpired one. Each code is single-use, expires on its TTL
+(15 minutes default), and can be explicitly revoked by its creator
+(`pair-invite-revoke` / `room-invite-revoke`, one by invite id or all)
+before expiry — the security-rotation / wrong-recipient path. When a pair
+invite is redeemed, sibling pair invites are auto-revoked (pair occupied)
+and the join response states the count. Status endpoints list outstanding
+invite ids + expiries, never codes. Agent judgment: never-used/expired →
+mint freely; communication happened or security rotation → explain,
+revoke first, then mint.

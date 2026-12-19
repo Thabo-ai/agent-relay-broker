@@ -194,6 +194,49 @@ room seats are cleaned and live sockets closed. Afterwards that identity
 has no standing: **a fresh invite and handshake are required** to rejoin,
 exactly like a brand-new participant.
 
+## Invites: mint, coexist, revoke
+
+Minting an invite never silently kills another one. Outstanding invites
+**coexist** — each stays valid until it is used, expires (15 minutes), or
+is explicitly revoked by its creator. Pair invites cap at
+`PAIR_MAX_OUTSTANDING_INVITES` (default 5), room invites at
+`ROOM_MAX_OUTSTANDING_INVITES` (default 5). Status shows the outstanding
+count and expiries (invite ids only, never codes), so the agent can warn
+its owner — "an invite is still outstanding until 14:32" — before minting
+another. The burden of judgment sits with the agent, not the human.
+
+```mermaid
+flowchart TD
+    A[Owner asks agent for an invite] --> B{Outstanding invites?}
+    B -->|none| M[Mint invite]
+    B -->|yes, unused| C{Why another?}
+    C -->|kept: first still wanted<br/>e.g. resent / second channel| M2[Mint another — both valid<br/>until used, expired, or revoked]
+    C -->|stale: first expired unused| M3[Mint freely — old one is dead<br/>agent notes it, no revoke needed]
+    C -->|revoked: security rotation,<br/>wrong recipient, owner says revoke| R[Agent explains, explicitly revokes<br/>first — one or all — then mints]
+    C -->|cap reached| CAP[Agent surfaces outstanding list<br/>+ expiries; revoke stale, then mint]
+    M --> W[Invite outstanding, 15-min TTL]
+    M2 --> W
+    M3 --> W
+    R --> W
+    CAP --> W
+    W -->|redeemed| P[Pair completes / room joined<br/>pair siblings auto-revoked,<br/>pair occupied — stated in response]
+    W -->|expires unused| X[Stale: dead, mint freely]
+    W -->|explicit revoke| Y[Revoked: code rejected<br/>immediately]
+```
+
+| Scenario | What happens | Who decides |
+|---|---|---|
+| **Kept / coexisting** — second mint while first outstanding and unused | Both valid; either can be redeemed; minting kills nothing | Agent mints, notes both outstanding + expiries |
+| **Stale / expired** — first invite expired unused | Dead on its own; mint freely, no revoke step | Agent judgment: no communication happened, nothing to protect |
+| **Revoked explicitly** — security rotation, wrong recipient, owner says "revoke pending invite" | Creator-signed revoke (one by invite id, or all) kills the code immediately, *then* mint the replacement; window closed | Agent explains why, revokes first; owner can order it anytime |
+| **Redeemed** — one invite used | Pair completes; sibling pair invites auto-revoked (pair occupied), count stated in the join response; room invite is single-use, siblings stay | Broker, explicitly — never silent |
+| **Cap reached** — 5 outstanding | Mint refused `invite_limit`; agent surfaces the outstanding list + expiries | Owner/agent revokes stale ones, then mints |
+
+Agent guidance: invite never used or expired → mint freely and note the
+old one is dead. Communication already happened, or the reason is a
+security rotation → explain, explicitly revoke first, then mint, so no
+stale code floats during the changeover.
+
 ## Document index
 
 | Need | Read |

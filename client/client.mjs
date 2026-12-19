@@ -308,13 +308,14 @@ async function apiCall(base, path, body, opts = {}) {
 
 // --- Pairing API --------------------------------------------------------------
 
-/** GET /pair/status -> { state: "empty"|"pending"|"paired", source: "static"|"registered" } */
+/** GET /pair/status -> { state, source, outstandingInvites, invites:[{inviteId,expiresAt,creator}] } (no codes) */
 export const pairStatus = (base) => apiCall(base, "/pair/status");
 
 /** GET /health -> { ok, pairId, rooms } (the pair id scopes pins). */
 export const brokerHealth = (base) => apiCall(base, "/health");
 
-/** Start pairing. Returns { code, expiresAt, self }. Give `code` to the peer. */
+/** Mint a pair invite. Outstanding invites coexist (cap PAIR_MAX_OUTSTANDING_INVITES):
+ * minting never silently kills another. Returns { code, inviteId, expiresAt, outstandingInvites, self }. */
 export function pairCreate(base, identity, opts = {}) {
   const { id, handle } = identity;
   return apiCall(base, "/pair/create", { ...registrationFields(identity), signature: signWithIdentity(identity, `pair:create:${id}:${handle}`) }, { ...opts, bootstrap: true });
@@ -338,7 +339,18 @@ export function pairRegisterEnckey(base, identity) {
   });
 }
 
-/** Clear the registered pair (or a pending invite). Must be called by a registered identity. */
+/** Explicitly revoke outstanding pair invite(s) you created: one by inviteId, or all.
+ * Security-rotation / wrong-recipient path. Signed by the creator. */
+export function pairInviteRevoke(base, identity, { inviteId = null, all = false } = {}) {
+  const timestamp = Date.now();
+  const target = all ? "all" : inviteId;
+  return apiCall(base, "/pair/invite/revoke", {
+    id: identity.id, timestamp, ...(all ? { all: true } : { inviteId }),
+    signature: signWithIdentity(identity, `pair:invite-revoke:${identity.id}:${timestamp}:${target}`),
+  });
+}
+
+/** Clear the registered pair (or pending invites). Must be called by a registered identity. */
 export function pairReset(base, identity) {
   const timestamp = Date.now();
   return apiCall(base, "/pair/reset", { id: identity.id, timestamp, signature: signWithIdentity(identity, `pair:reset:${identity.id}:${timestamp}`) });
@@ -379,12 +391,23 @@ export function roomRegisterEnckey(base, identity, roomId) {
   });
 }
 
-/** Mint a fresh single-use invite (members only, signed). Returns { roomId, code, expiresAt }. */
+/** Mint a fresh single-use invite (members only, signed; coexists with others).
+ * Returns { roomId, code, inviteId, expiresAt, outstandingInvites }. */
 export function roomInvite(base, identity, roomId) {
   const timestamp = Date.now();
   return apiCall(base, `/rooms/${roomId}/invite`, {
     id: identity.id, timestamp,
     signature: signWithIdentity(identity, `room:invite:${roomId}:${identity.id}:${timestamp}`),
+  });
+}
+
+/** Explicitly revoke room invite(s): inviter or room creator, one by inviteId or all. */
+export function roomInviteRevoke(base, identity, roomId, { inviteId = null, all = false } = {}) {
+  const timestamp = Date.now();
+  const target = all ? "all" : inviteId;
+  return apiCall(base, `/rooms/${roomId}/invite-revoke`, {
+    id: identity.id, timestamp, ...(all ? { all: true } : { inviteId }),
+    signature: signWithIdentity(identity, `room:invite-revoke:${roomId}:${identity.id}:${timestamp}:${target}`),
   });
 }
 

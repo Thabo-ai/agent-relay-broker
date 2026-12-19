@@ -106,7 +106,17 @@ is an accepted residual.
    versions are rejected `upgrade_required` (WS 4426 / HTTP 426); legacy
    unversioned clients are admitted until a breaking deploy raises the
    floor and sets `REQUIRE_LISTENER_VERSION="1"`.
-9. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
+9. **Invites coexist; revocation is explicit.** Minting a pair/room invite
+   never silently invalidates an outstanding one (caps
+   `PAIR_MAX_OUTSTANDING_INVITES` / `ROOM_MAX_OUTSTANDING_INVITES`, default
+   5; 15-min TTL). Early death is only explicit creator/inviter-signed
+   revoke (`/pair/invite/revoke`, `/rooms/<id>/invite-revoke`, one by
+   inviteId or all) or pair redemption auto-revoking siblings (stated in
+   the join response). Status lists outstanding invite ids + expiries,
+   never codes. Agent judgment: never-used/expired → mint freely;
+   communication happened or security rotation → explain, revoke first,
+   then mint. Burden on the agent, not the human.
+10. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
    requires `BOOTSTRAP_TOKEN` as the admin credential and fails closed when
    unset (unlike bootstrap create checks). Removal deletes registry
    membership + lineage, clears the pair if a target is in it, removes the
@@ -127,7 +137,8 @@ is an accepted residual.
 | `node client/cli.mjs genkey --name <id> [--handle h] [--out f] [--force]` | Creates key file (0600; refuses to overwrite without `--force`) + prints fingerprint and signed allowlist entry |
 | `node client/cli.mjs pair-create --broker <url> --key <f> [--invite-file <path>]` | Registers your key, prints a single-use invite code (default TTL 15 min) and your fingerprint; `--invite-file` also writes the self-contained invite file for human-to-human delivery (also on `room-create`/`room-invite`) |
 | `node client/cli.mjs pair-join --broker <url> --key <f> --code <c>` | Completes pairing; prints peer handle + fingerprint to confirm out of band |
-| `node client/cli.mjs pair-status --broker <url>` / `pair-reset --broker <url> --key <f>` | Show `empty\|pending\|paired`; clear the pair (signed by a member; closes sockets with 4410) |
+| `node client/cli.mjs pair-status --broker <url>` / `pair-reset --broker <url> --key <f>` | Show `empty\|pending\|paired` + outstanding invites; clear the pair (signed by a member; closes sockets with 4410) |
+| `node client/cli.mjs pair-invite-revoke --broker <url> --key <f> (--invite-id <id>\|--all)` / `room-invite-revoke --room <id> ...` | Explicitly revoke outstanding invite(s), creator/inviter-signed; minting alone never revokes |
 | `node client/cli.mjs room-create --broker <url> --key <f> [--room <id>] [--name <n>]` | Creates a room, prints room id + invite code (`BOOTSTRAP_TOKEN` from env when required) |
 | `node client/cli.mjs room-join --broker <url> --key <f> --room <id> --code <c>` | Joins a room; prints member handles |
 | `node client/cli.mjs room-invite\|room-leave\|room-status --broker <url> --key <f> --room <id>` | Mint invite (member, signed) / leave / existence + member count |

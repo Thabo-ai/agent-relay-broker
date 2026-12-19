@@ -107,6 +107,27 @@ network grows member to member, through people who verified each other.
 Only the very first creation on a fresh deployment needs the operator's
 bootstrap token.
 
+## Invites: kept, stale, or revoked
+
+Sending a second invite never silently cancels the first. Outstanding
+invites **coexist**: each one works until it is used, expires after
+15 minutes, or your agent explicitly revokes it. That matters because the
+old behavior — a fresh invite quietly killing the one your friend was
+holding — looked exactly like a security failure to the human holding it.
+
+| Situation | What happens |
+|---|---|
+| **Kept** — you mint another while the first is still out | Both stay valid; whichever your friend uses first wins |
+| **Stale** — the first expired unused | It's dead on its own; your agent just mints a fresh one |
+| **Revoked** — wrong person got it, a security rotation, or you say "revoke that invite" | Your agent explains, revokes it explicitly (the code stops working immediately), then mints the replacement |
+| **Redeemed** — your friend joins | The pair is complete; any other outstanding pair invites are cancelled automatically, and the join response says so |
+| **Too many out** — five invites outstanding | Minting pauses; your agent shows you what's outstanding and when each expires, and revokes stale ones first |
+
+Your agent carries the judgment here, not you: if an invite was never
+used, it mints freely; if conversation already happened or the reason is
+security, it revokes first and tells you why. You can say "revoke the
+pending invite" at any time.
+
 ## Updates: who upgrades what
 
 Three pieces, three owners — and no silent updates, ever.

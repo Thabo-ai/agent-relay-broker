@@ -8,14 +8,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { generateIdentity, RelayClient, pairStatus, pairCreate, pairJoin, pairReset } from "../client/client.mjs";
+import { generateIdentity, RelayClient, pairStatus, pairCreate, pairJoin, pairReset, pairInviteRevoke, roomCreate, roomInvite, roomInviteRevoke, roomJoin, roomStatus } from "../client/client.mjs";
 import { startBroker } from "./harness.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PORT = 8788;
 const BASE = `http://127.0.0.1:${PORT}`;
 const WS_URL = `ws://127.0.0.1:${PORT}/relay`;
-const INVITE_TTL_MS = 1500;
+const INVITE_TTL_MS = 6000;
 
 const results = [];
 function record(name, ok, detail = "") {
@@ -47,7 +47,7 @@ try {
 
   broker = await startBroker(root, PORT, ["--persist-to", persistDir,
     "--var", "ALLOWLIST_JSON:[]", "--var", "PAIR_ID:pairing-smoke",
-    "--var", `PAIR_INVITE_TTL_MS:${INVITE_TTL_MS}`, "--var", "DEBUG_STATE:0",]);
+    "--var", `PAIR_INVITE_TTL_MS:${INVITE_TTL_MS}`, "--var", "PAIR_MAX_OUTSTANDING_INVITES:2", "--var", "DEBUG_STATE:0",]);
 
   await broker.waitHealthy();
   record("broker starts with empty allowlist", true);
@@ -91,13 +91,26 @@ try {
   const created = await pairCreate(BASE, alice);
   record("pair-create returns invite code and fingerprint", typeof created.code === "string" && created.code.length >= 20 && created.self.fingerprint === alice.fingerprint);
   st = await pairStatus(BASE);
-  record("status is pending after create", st.state === "pending");
-  record("second create rejected while invite pending", await rejects(pairCreate(BASE, mallory), "invite_pending"));
+  record("status is pending after create with 1 outstanding invite", st.state === "pending" && st.outstandingInvites === 1 && st.invites[0].inviteId === created.inviteId && !JSON.stringify(st).includes(created.code), JSON.stringify(st));
+  // Coexistence: a second mint by the same creator does not kill the first.
+  const created2 = await pairCreate(BASE, alice);
+  st = await pairStatus(BASE);
+  record("second pair invite coexists (status shows 2 outstanding + expiries)", created2.outstandingInvites === 2 && st.outstandingInvites === 2 && st.invites.every((i) => i.expiresAt && i.creator.id === "alice"));
+  record("different creator cannot mint over pending pair", await rejects(pairCreate(BASE, mallory), "invite_pending"));
+  record("outstanding cap enforced", await rejects(pairCreate(BASE, alice), "invite_limit"));
+  record("revoke by non-creator rejected", await rejects(pairInviteRevoke(BASE, mallory, { inviteId: created2.inviteId }), "revoke_denied"));
+  const revoked = await pairInviteRevoke(BASE, alice, { inviteId: created2.inviteId });
+  record("explicit revoke one invite", revoked.revoked === 1 && revoked.outstandingInvites === 1);
+  record("revoked invite code rejected", await rejects(pairJoin(BASE, bob, created2.code), "invalid_invite"));
+  const created3 = await pairCreate(BASE, alice);
+  record("mint again after revoke (2 outstanding)", created3.outstandingInvites === 2);
   record("join with wrong code rejected", await rejects(pairJoin(BASE, bob, "not-the-code"), "invalid_invite"));
   record("join with same id as creator rejected", await rejects(pairJoin(BASE, alice, created.code), "identity_conflict"));
 
+  // Redeem the FIRST invite after later mints: it stayed valid throughout.
   const joined = await pairJoin(BASE, bob, created.code);
-  record("join succeeds and returns peer fingerprint", joined.paired === true && joined.peer.fingerprint === alice.fingerprint && joined.self.fingerprint === bob.fingerprint);
+  record("first invite still redeemable after second mint; siblings auto-revoked", joined.paired === true && joined.revokedSiblingInvites === 1 && joined.outstandingInvites === 0 && joined.peer.fingerprint === alice.fingerprint && joined.self.fingerprint === bob.fingerprint);
+  record("sibling invite dead after redemption", await rejects(pairJoin(BASE, mallory, created3.code), "already_paired"));
   record("status is paired after join", (await pairStatus(BASE)).state === "paired");
   record("invite code is single-use (rejoin rejected)", await rejects(pairJoin(BASE, mallory, created.code), "already_paired"));
   record("create rejected once paired", await rejects(pairCreate(BASE, mallory), "already_paired"));
@@ -135,7 +148,23 @@ try {
   record("expired invite is rejected", await rejects(pairJoin(BASE, bob, c2.code), "invalid_invite"));
   record("status returns to empty after invite expiry", (await pairStatus(BASE)).state === "empty");
   const c3 = await pairCreate(BASE, bob);
-  record("new invite allowed after expiry", typeof c3.code === "string");
+  record("new invite allowed after expiry (stale invite never blocks)", typeof c3.code === "string");
+  const revokedAll = await pairInviteRevoke(BASE, bob, { all: true });
+  record("explicit revoke all outstanding", revokedAll.revoked === 1 && revokedAll.outstandingInvites === 0 && (await pairStatus(BASE)).state === "empty");
+  record("revoked-all code rejected", await rejects(pairJoin(BASE, alice, c3.code), "invalid_invite"));
+
+  // Room invites coexist too, with symmetric explicit revoke.
+  const carol = generateIdentity("carol", "carol");
+  const room = await roomCreate(BASE, alice, { roomId: "invite-room" });
+  const rInv2 = await roomInvite(BASE, alice, "invite-room");
+  let rst = await roomStatus(BASE, "invite-room");
+  record("room invites coexist (2 outstanding in status)", rst.outstandingInvites === 2 && rInv2.inviteId !== room.inviteId);
+  record("room revoke by non-member rejected", await rejects(roomInviteRevoke(BASE, mallory, "invite-room", { inviteId: rInv2.inviteId }), "not_a_member"));
+  const rRevoked = await roomInviteRevoke(BASE, alice, "invite-room", { inviteId: rInv2.inviteId });
+  record("room explicit revoke one", rRevoked.revoked === 1 && rRevoked.outstandingInvites === 1);
+  record("revoked room code rejected", await rejects(roomJoin(BASE, carol, "invite-room", rInv2.code), "invalid_invite"));
+  const rJoined = await roomJoin(BASE, carol, "invite-room", room.code);
+  record("first room invite still redeemable after second mint+revoke", rJoined.joined === true);
 } catch (err) {
   record("pairing smoke harness", false, err.message);
   console.error("\n" + (broker ? broker.failureContext(err) : "(broker never started)"));

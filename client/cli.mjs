@@ -3,7 +3,9 @@
 // member has an encryption key are E2E-required (v3 ciphertext, broker
 // blind); other scopes are signed-plaintext and dev-only.
 //   node client/cli.mjs genkey --name alice [--handle alice] [--out alice.key.json] [--force]
-//   node client/cli.mjs pair-create|pair-join|pair-status|pair-reset --broker <url> --key <file> [--code <invite>]
+//   node client/cli.mjs pair-create|pair-join|pair-status|pair-reset|pair-invite-revoke --broker <url> --key <file> [--code <invite>]
+//   node client/cli.mjs pair-invite-revoke --broker <url> --key <file> (--invite-id <id>|--all)   (creator, signed)
+//   node client/cli.mjs room-invite-revoke --broker <url> --key <file> --room <id> (--invite-id <id>|--all)
 //   node client/cli.mjs room-create --broker <url> --key <file> [--room <id>] [--name <name>]
 //   node client/cli.mjs room-join --broker <url> --key <file> --room <id> --code <invite>
 //   node client/cli.mjs room-invite|room-leave|room-status --broker <url> --key <file> --room <id>
@@ -28,8 +30,8 @@ import fs from "node:fs";
 import readline from "node:readline";
 import {
   generateIdentity, ensureEncryptionKey, rotateEncryptionKey, RelayClient, PinStore, allowlistEntry,
-  pairStatus, pairCreate, pairJoin, pairReset, pairRegisterEnckey, brokerHealth, pinScopeKey,
-  roomCreate, roomJoin, roomInvite, roomLeave, roomRemove, roomStatus, roomRelayUrl, roomRegisterEnckey, buildIndabaInvite,
+  pairStatus, pairCreate, pairJoin, pairReset, pairInviteRevoke, pairRegisterEnckey, brokerHealth, pinScopeKey,
+  roomCreate, roomJoin, roomInvite, roomInviteRevoke, roomLeave, roomRemove, roomStatus, roomRelayUrl, roomRegisterEnckey, buildIndabaInvite,
   adminRemoveMember, adminResetMembers,
 } from "./client.mjs";
 import { writeFileAtomic } from "./fsutil.mjs";
@@ -147,7 +149,7 @@ if (cmd === "genkey") {
   const keyFile = arg("key");
   const room = arg("room");
   const needsKey = cmd !== "pair-status" && cmd !== "room-status";
-  const needsRoom = ["room-join", "room-invite", "room-leave", "room-status", "room-rotate", "room-remove"].includes(cmd);
+  const needsRoom = ["room-join", "room-invite", "room-invite-revoke", "room-leave", "room-status", "room-rotate", "room-remove"].includes(cmd);
   if (!broker || (needsKey && !keyFile) || (needsRoom && !room)) {
     console.error(`usage: ${cmd} --broker <url>${needsKey ? " --key <file>" : ""}${needsRoom ? " --room <id>" : ""}${cmd.endsWith("-join") ? " --code <invite>" : ""}`);
     process.exit(1);
@@ -158,7 +160,7 @@ if (cmd === "genkey") {
       console.log(JSON.stringify(await pairStatus(broker)));
     } else if (cmd === "pair-create") {
       const r = await pairCreate(broker, identity);
-      console.log(`invite code: ${r.code}  (expires ${r.expiresAt})`);
+      console.log(`invite code: ${r.code}  (invite ${r.inviteId}, expires ${r.expiresAt}, ${r.outstandingInvites} outstanding — earlier invites stay valid)`);
       console.log(`your fingerprint: ${r.self.fingerprint}`);
       console.log("send the code to your peer; confirm fingerprints out of band after they join");
       if (arg("invite-file")) writeInviteFile(arg("invite-file"), { broker, scope: { kind: "pair" }, code: r.code, expiresAt: r.expiresAt, identity });
@@ -170,6 +172,14 @@ if (cmd === "genkey") {
       console.log(`your fingerprint: ${r.self.fingerprint}`);
       console.log(`peer fingerprint: ${r.peer.fingerprint}  <- confirm with the peer out of band`);
       console.log(`then pin it before first connect: trust --broker ${broker} --key ${keyFile} --id ${r.peer.id} --fingerprint ${r.peer.fingerprint}`);
+    } else if (cmd === "pair-invite-revoke" || cmd === "room-invite-revoke") {
+      const all = process.argv.includes("--all");
+      const inviteId = arg("invite-id");
+      if (!all && !inviteId) { console.error(`${cmd} requires --invite-id <id> or --all`); process.exit(1); }
+      const r = cmd === "pair-invite-revoke"
+        ? await pairInviteRevoke(broker, identity, { inviteId, all })
+        : await roomInviteRevoke(broker, identity, room, { inviteId, all });
+      console.log(`revoked ${r.revoked} invite(s); ${r.outstandingInvites} outstanding`);
     } else if (cmd === "pair-reset") {
       await pairReset(broker, identity);
       console.log("pairing reset");
@@ -189,7 +199,7 @@ if (cmd === "genkey") {
       console.log("members stay UNVERIFIED (no keys shared with them) until you trust each one: obtain its fingerprint out of band, then run `trust --id <member> --fingerprint <fp>`");
     } else if (cmd === "room-invite") {
       const r = await roomInvite(broker, identity, room);
-      console.log(`invite code: ${r.code}  (expires ${r.expiresAt})`);
+      console.log(`invite code: ${r.code}  (invite ${r.inviteId}, expires ${r.expiresAt}, ${r.outstandingInvites} outstanding)`);
       if (arg("invite-file")) writeInviteFile(arg("invite-file"), { broker, scope: { kind: "room", roomId: room }, code: r.code, expiresAt: r.expiresAt, identity });
     } else if (cmd === "room-leave") {
       const r = await roomLeave(broker, identity, room);
@@ -319,6 +329,6 @@ if (cmd === "genkey") {
   });
   }
 } else {
-  console.error("commands: genkey | members-remove | members-reset | pair-status | pair-create | pair-join | pair-reset | room-create | room-join | room-invite | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect | poll");
+  console.error("commands: genkey | members-remove | members-reset | pair-status | pair-create | pair-join | pair-reset | pair-invite-revoke | room-create | room-join | room-invite | room-invite-revoke | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect | poll");
   process.exit(1);
 }
