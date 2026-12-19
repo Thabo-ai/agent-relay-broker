@@ -205,6 +205,14 @@ count and expiries (invite ids only, never codes), so the agent can warn
 its owner — "an invite is still outstanding until 14:32" — before minting
 another. The burden of judgment sits with the agent, not the human.
 
+Invite management is **member-level, not admin-gated**: any network member
+may mint invites and revoke their own (room invites: the inviter or the room
+creator). Nobody can revoke someone else's invite — that would let any member
+sabotage another's onboarding; the 15-minute expiry bounds the risk, and the
+fingerprint ceremony remains the human gate before trust. The admin's powers
+are separate and narrower: deploy the broker, restate supported-listener
+versions, raise the version floor, and deregister membership (clean slate).
+
 ```mermaid
 flowchart TD
     A[Owner asks agent for an invite] --> B{Outstanding invites?}

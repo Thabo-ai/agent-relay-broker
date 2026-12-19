@@ -109,6 +109,8 @@ bootstrap token.
 
 ## Invites: kept, stale, or revoked
 
+Any member can invite others and revoke their own invites — that never needs the admin. Nobody can revoke someone else's invite; invites expire in 15 minutes on their own. The admin alone runs the broker and can deregister a member entirely (clean slate), which is the backstop, not the day-to-day path.
+
 Sending a second invite never silently cancels the first. Outstanding
 invites **coexist**: each one works until it is used, expires after
 15 minutes, or your agent explicitly revokes it. That matters because the
