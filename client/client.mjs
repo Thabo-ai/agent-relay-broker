@@ -490,6 +490,7 @@ export class RelayClient extends EventEmitter {
     url, identity, roomId = null, autoReconnect = true, pingMs = 25000,
     e2eStateFile = null,
     pinStoreFile = null,
+    pinStore = null,
     trusted = {},
     allowPlaintext = false,
     freshnessMs = 15 * 60 * 1000,
@@ -525,7 +526,9 @@ export class RelayClient extends EventEmitter {
     this.httpAcks = [];
     this.httpFlushing = false;
     this.pollWake = null;
-    this.pins = new PinStore(pinStoreFile);
+    // pinStore: share one PinStore instance across clients in one process
+    // (multi-scope listener) so concurrent scope saves cannot clobber each other.
+    this.pins = pinStore ?? new PinStore(pinStoreFile);
     this.trustedSeed = { ...trusted };
     this.scopeId = null; // "pair:<pairId>" | "room:<roomId>", from the signed challenge
     this.scopeKey = null; // "<host>|<scopeId>"
@@ -1314,9 +1317,10 @@ export class RelayClient extends EventEmitter {
     if (this.transport === "http") {
       this.httpAcks.push(payload);
       this.pollWake?.();
-      return;
+    } else {
+      this.#sendBestEffort(envelope(this.identity.id, envlp.from, "ack", payload));
     }
-    this.#sendBestEffort(envelope(this.identity.id, envlp.from, "ack", payload));
+    this.emit("ack_sent", { ackFor: envlp.id, to: envlp.from });
   }
 
   #onPeerFrame(envlp) {

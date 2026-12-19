@@ -9,33 +9,71 @@
 // the TTL only covers reconnect gaps, and the client's reconnect backoff
 // caps at 30 s, far inside the window.
 //
-// Resource profile: one WebSocket, a 4-byte ping every 25 s, no polling of
-// the broker, no model calls. Idle cost is effectively zero bandwidth and
-// zero tokens. Tokens are spent only when the agent wakes to read a message
-// that actually arrived.
+// One process can hold many scopes: the pair plus any number of rooms
+// (--scopes pair,room:<roomId>[,room:<id>...]). One inbox (every record
+// tagged with its scope), one outbox (routed by line prefix), one shared
+// pin store, and one E2E state file per scope (each locked: one process
+// per state file — see below).
+//
+// Resource profile: one WebSocket per scope (or one HTTPS long-poll per
+// scope with --transport http), a 4-byte ping every 25 s per socket, no
+// model calls. Idle cost is effectively zero tokens. Tokens are spent only
+// when the agent wakes to read a message that actually arrived.
 //
 // Interface (files, so any harness can drive it):
-//   --inbox <file>   received messages are appended here as JSON lines
-//                    {id, from, fromHandle, room, seq, replyTo, timestamp, text}
-//   --outbox <file>  append lines "@handle text" (pair) or "#roomId text"
-//                    (room) here, each ending in a newline. The listener tracks
-//                    a byte offset in its state file and never truncates or
-//                    rewrites the file; if you empty it yourself the offset
-//                    resets. Only complete (newline-terminated) lines are sent.
-//   --state <file>   JSON state: seen envelope ids (dedupe), outbox offset;
-//                    E2E sender-key state persists beside it (<state>.e2e-state.json,
-//                    locked: one process per state file) and pins in <state>.pins.json
+//   --inbox <file>   received messages appended as JSON lines
+//                    {id, scope, from, fromHandle, room, seq, replyTo,
+//                     timestamp, text, encrypted}; scope is "pair" or
+//                    "room:<roomId>"
+//   --outbox <file>  append lines, each ending in a newline:
+//                      "@handle text"   -> pair scope
+//                      "#roomId text"   -> that room scope
+//                      "/rotate"        -> rotate the (single) room sender key
+//                      "/rotate #roomId"-> rotate that room's sender key
+//                    The listener tracks a byte offset in its state file and
+//                    never truncates or rewrites the file; if you empty it
+//                    yourself the offset resets. Only complete
+//                    (newline-terminated) lines are sent.
+//   --state <file>   JSON state: seen envelope ids (dedupe, scope-tagged),
+//                    outbox offset. E2E sender-key state persists beside it:
+//                    single-scope keeps the legacy <state>.e2e-state.json;
+//                    multi-scope uses <state>.pair.e2e-state.json and
+//                    <state>.room-<roomId>.e2e-state.json (each locked: one
+//                    process per state file). Pins in <state>.pins.json,
+//                    shared by all scopes in this process.
 //   --pins <file>    pin store override (default <state>.pins.json)
 //   inbox, outbox, state and the files beside it are created 0600: the inbox
 //   holds decrypted plaintext.
-//   outbox "/rotate" rotates the room sender key (rooms only)
 //   --wake-cmd <cmd> optional shell command run once per new message
 //                    (e.g. touch a watched file, call a webhook); the
 //                    message JSON is passed on stdin
+//   --wake-file <f>  optional file appended one metadata JSON line per new
+//                    message {scope, fromHandle, at, id} — no message body —
+//                    so file-watching harnesses/hooks can wake the agent.
+//                    Created 0600 like the inbox.
+//   --heartbeat-file <f>
+//                    optional file rewritten every 30 s (and at startup)
+//                    with {pid, at, scopes, connected:[...]} so a watchdog
+//                    can tell alive from dead. --heartbeat-ms overrides.
+//   --log <file>     append-only audit log (default <state>.audit.jsonl),
+//                    created 0600, never truncated/rewritten by the listener:
+//                    one JSON line per comms event (message_received/sent
+//                    with full text — the transcript source — acks, wakes,
+//                    connect/disconnect, expired, key_change/blocked,
+//                    errors, start/stop). Plaintext at rest: protect it
+//                    like the inbox. No secrets/key material/invite codes.
+//   --log-max-bytes  rotate the audit log at this size (rename to <log>.1,
+//                    replacing any previous .1; default 67108864 = 64 MiB,
+//                    0 disables rotation)
 //   --key <file>     identity key file (from `cli.mjs genkey`)
-//   --url <ws-url>   broker relay URL, e.g. wss://host/relay
-//   --room <id>      listen in a room instead of the pair relay
-//                    (url may be the broker base or the pair relay URL)
+//   --url <url>      broker URL: wss://host/relay, wss://host, or
+//                    https://host (http transport). --broker is an alias.
+//   --scopes <list>  comma list: pair, room:<roomId>, ... (default: pair)
+//   --room <id>      legacy single-scope form: listen in one room
+//   --transport <t>  ws (default) or http (HTTPS long-poll; for agents whose
+//                    proxy rejects WebSocket upgrades)
+//   --pair-id <id>   pair scope id for pin scoping (default default-pair)
+//   --poll-wait-ms   http long-poll wait (default 20000, broker caps 25 s)
 //
 // The listener is plumbing only. It never interprets message content; the
 // agent reads the inbox and decides what to do. Acks are transport receipt
@@ -43,11 +81,13 @@
 //
 // Usage:
 //   node client/listener.mjs --key alice.key.json --url wss://host/relay \
-//     --inbox inbox.jsonl --outbox outbox.txt --state state.json
+//     --scopes pair,room:team --inbox inbox.jsonl --outbox outbox.txt \
+//     --state state.json --wake-file wake.jsonl --heartbeat-file heartbeat.json
 
 import fs from "node:fs";
 import { spawn } from "node:child_process";
-import { RelayClient, roomRelayUrl } from "./client.mjs";
+import { RelayClient, brokerHttpBase, roomRelayUrl } from "./client.mjs";
+import { PinStore } from "./pins.mjs";
 import { appendPrivate, ensurePrivateFile, writeFileAtomic } from "./fsutil.mjs";
 
 function arg(name, fallback) {
@@ -56,19 +96,57 @@ function arg(name, fallback) {
 }
 
 const keyFile = arg("key");
-const roomId = arg("room");
-const url = roomId
-  ? roomRelayUrl(arg("url", "ws://127.0.0.1:8787/relay"), roomId)
-  : arg("url", "ws://127.0.0.1:8787/relay");
+const baseUrl = arg("broker", arg("url", "ws://127.0.0.1:8787/relay"));
 const inboxFile = arg("inbox", "inbox.jsonl");
 const outboxFile = arg("outbox", "outbox.txt");
 const stateFile = arg("state", "state.json");
 const wakeCmd = arg("wake-cmd");
+const wakeFile = arg("wake-file");
+const heartbeatFile = arg("heartbeat-file");
+const heartbeatMs = Math.max(250, Number(arg("heartbeat-ms", "30000")) || 30000);
+const logFile = arg("log", `${stateFile}.audit.jsonl`);
+const logMaxBytes = Number(arg("log-max-bytes", "67108864"));
 const pinsFile = arg("pins", `${stateFile}.pins.json`);
+const transport = arg("transport", "ws");
+const pairId = arg("pair-id", "default-pair");
+const pollWaitMs = Number(arg("poll-wait-ms", "20000")) || 20000;
 
-if (!keyFile) {
-  console.error("usage: listener.mjs --key <file> [--url <ws>] [--room <id>] [--inbox f] [--outbox f] [--state f] [--wake-cmd cmd]");
+if (!keyFile || !["ws", "http"].includes(transport)) {
+  console.error("usage: listener.mjs --key <file> [--url <url>|--broker <url>] [--scopes pair,room:<id>...] [--room <id>] [--transport ws|http] [--inbox f] [--outbox f] [--state f] [--wake-cmd cmd] [--wake-file f] [--heartbeat-file f] [--log f] [--log-max-bytes n]");
   process.exit(1);
+}
+
+// --- scopes -------------------------------------------------------------------
+// Legacy: --room <id> alone = that room; neither flag = pair only.
+function parseScopes() {
+  const raw = arg("scopes");
+  const parts = raw ? raw.split(",").map((s) => s.trim()).filter(Boolean)
+    : arg("room") ? [`room:${arg("room")}`] : ["pair"];
+  const scopes = [];
+  for (const part of parts) {
+    if (part === "pair") scopes.push({ tag: "pair", roomId: null });
+    else if (/^room:([a-z0-9][a-z0-9_-]{0,47})$/.test(part)) scopes.push({ tag: part, roomId: part.slice(5) });
+    else { console.error(`bad scope "${part}" (want pair or room:<roomId>)`); process.exit(1); }
+  }
+  const unique = [...new Map(scopes.map((s) => [s.tag, s])).values()];
+  if (unique.length === 0) { console.error("no scopes"); process.exit(1); }
+  return unique;
+}
+const scopes = parseScopes();
+const multiScope = scopes.length > 1;
+
+function scopeUrl(scope) {
+  if (scope.roomId) return roomRelayUrl(baseUrl, scope.roomId);
+  const base = brokerHttpBase(baseUrl);
+  return transport === "http" ? base : `${base.replace(/^http/, "ws")}/relay`;
+}
+function e2eStateFileFor(scope) {
+  // Single-scope keeps the legacy path so existing deployments keep their
+  // sender-key state; multi-scope needs one locked file per scope because
+  // each RelayClient locks and rewrites its whole E2E state file.
+  if (!multiScope) return `${stateFile}.e2e-state.json`;
+  return scope.roomId ? `${stateFile}.room-${scope.roomId}.e2e-state.json`
+    : `${stateFile}.pair.e2e-state.json`;
 }
 
 const identity = JSON.parse(fs.readFileSync(keyFile, "utf8"));
@@ -79,101 +157,202 @@ try { state = { ...state, ...JSON.parse(fs.readFileSync(stateFile, "utf8")) }; }
 const seen = new Set(state.seen);
 function saveState() {
   // Cap the seen list; ids only need to cover the broker's redelivery window.
-  const arr = [...seen].slice(-500);
+  const arr = [...seen].slice(-1000);
   writeFileAtomic(stateFile, JSON.stringify({ seen: arr, outboxOffset: state.outboxOffset }) + "\n");
 }
 ensurePrivateFile(inboxFile);
 ensurePrivateFile(outboxFile);
+if (wakeFile) ensurePrivateFile(wakeFile);
+ensurePrivateFile(logFile);
+
+// --- audit log (harness-owned, append-only) -----------------------------------
+// Every comms event, one JSON line, full message text for received/sent so
+// the log is the transcript source (filter message_received/message_sent).
+// Never truncated or rewritten; optional size rotation renames to <log>.1.
+let logBytes = 0;
+try { logBytes = fs.statSync(logFile).size; } catch { /* fresh */ }
+function audit(event, fields = {}) {
+  const line = JSON.stringify({ at: new Date().toISOString(), event, ...fields }) + "\n";
+  try {
+    if (logMaxBytes > 0 && logBytes > 0 && logBytes + Buffer.byteLength(line) > logMaxBytes) {
+      try { fs.renameSync(logFile, `${logFile}.1`); } catch { /* raced */ }
+      ensurePrivateFile(logFile);
+      logBytes = 0;
+    }
+    appendPrivate(logFile, line);
+    logBytes += Buffer.byteLength(line);
+  } catch (err) {
+    console.error(new Date().toISOString(), `audit log write failed: ${err.message}`);
+  }
+}
 
 function log(...parts) {
   console.log(new Date().toISOString(), ...parts);
 }
 
-// --- client -------------------------------------------------------------------
-let client;
-try {
-  client = new RelayClient({
-    url, identity, roomId: roomId ?? undefined, autoReconnect: true,
-    e2eStateFile: `${stateFile}.e2e-state.json`, pinStoreFile: pinsFile,
+// --- clients (one per scope, shared pin store) --------------------------------
+// One PinStore instance for all scopes: separate instances over one file
+// would each save their own copy and clobber the other scopes' pins.
+const pinStore = new PinStore(pinsFile);
+const entries = []; // {scope, client, authenticated}
+const byTag = new Map();
+
+function inboxEvent(scope, event, fields) {
+  appendPrivate(inboxFile, JSON.stringify({ event, scope: scope.tag, ...fields, at: new Date().toISOString() }) + "\n");
+}
+
+function wireClient(entry) {
+  const { scope, client } = entry;
+  client.on("authenticated", (p) => {
+    entry.authenticated = true;
+    const mode = p.e2eReady ? "E2E encrypted" : "NOT E2E yet: sends are refused until every member has an encryption key";
+    if (p.room) log(`[${scope.tag}] authenticated as @${p.handle} in room ${p.room}; members: ${(p.members ?? []).map((m) => "@" + m.handle).join(", ")} (${mode})`);
+    else log(`[${scope.tag}] authenticated as @${p.handle}; peer is @${p.peer?.handle ?? "?"} (${mode})`);
+    audit("connected", { scope: scope.tag, transport, detail: "authenticated" });
+    audit("authenticated", { scope: scope.tag, transport, detail: p.e2eReady ? "e2eReady" : "not_e2e_ready" });
+    writeHeartbeat();
+    drainOutbox(); // flush anything queued while we were down
   });
-} catch (err) {
-  console.error(`listener cannot start: ${err.message}`);
-  process.exit(1);
+  client.on("close", ({ code }) => {
+    entry.authenticated = false;
+    log(`[${scope.tag}] disconnected (code ${code}); reconnecting…`);
+    audit("disconnected", { scope: scope.tag, transport, detail: `code ${code}` });
+    audit("reconnecting", { scope: scope.tag, transport, detail: "backoff" });
+    writeHeartbeat();
+  });
+  client.on("error", (e) => {
+    const code = e.payload?.code ?? "error";
+    log(`[${scope.tag}] broker error: ${code} — ${e.payload?.message ?? ""}`);
+    audit(code === "pin_mismatch" ? "key_change" : "error",
+      { scope: scope.tag, transport, detail: `${code}: ${e.payload?.message ?? ""}`.slice(0, 500) });
+    // Integrity/trust errors are surfaced to the agent through the inbox too.
+    if (["pin_mismatch", "bad_enckey_statement", "enckey_rollback", "audience_mismatch", "scope_mismatch", "self_key_mismatch",
+         "downgrade_claimed", "downgrade_inbound", "replayed_inbound", "stale_inbound", "bad_signature_inbound", "bad_ack_signature", "state_reset"].includes(code)) {
+      inboxEvent(scope, "integrity_error", { code, message: e.payload?.message ?? "", forId: e.payload?.forId ?? null });
+    }
+  });
+  client.on("unverified_member", (m) => {
+    log(`[${scope.tag}] UNVERIFIED member @${m.handle} [${m.id}] fingerprint ${m.fingerprint}; no sender keys shared until trusted (trust --id ${m.id} --fingerprint <fp>)`);
+    inboxEvent(scope, "unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, room: m.room });
+    audit("blocked", { scope: scope.tag, detail: `unverified_member @${m.handle} [${m.id}]` });
+  });
+  client.on("unverified_inbound", (m) => log(`[${scope.tag}] dropped ${m.type} from unverified @${m.fromHandle}`));
+  client.on("gap", (g) => {
+    log(`[${scope.tag}] GAP from @${g.fromHandle}: counter ${g.expected} -> ${g.got}; a message may have been dropped by the broker`);
+    inboxEvent(scope, "gap", { from: g.from, fromHandle: g.fromHandle, expected: g.expected, got: g.got });
+  });
+  client.on("no_receipt", (m) => log(`[${scope.tag}] no broker receipt for ${m.id} yet`));
+  client.on("unconfirmed", (m) => {
+    log(`[${scope.tag}] UNCONFIRMED ${m.id}: no ack from ${m.missing.join(", ")} and no expiry notice; it may have been lost`);
+    inboxEvent(scope, "unconfirmed", { id: m.id, missing: m.missing });
+  });
+  client.on("trust_updated", () => log(`[${scope.tag}] trust store changed; member trust re-evaluated`));
+  client.on("socketError", (err) => log(`[${scope.tag}] socket error: ${err.message}`));
+  client.on("ack", (e) => {
+    log(`[${scope.tag}] ack from ${e.from} for ${e.payload?.ackFor ?? "?"}`);
+    audit("ack_received", { scope: scope.tag, ackFor: e.payload?.ackFor ?? null, from: e.from });
+  });
+  client.on("ack_sent", (e) => audit("ack_sent", { scope: scope.tag, ackFor: e.ackFor, from: identity.id, to: e.to }));
+  client.on("expired", (e) => {
+    log(`[${scope.tag}] expired unacked ${e.payload?.forId ?? "?"}; unacked: ${(e.payload?.unacked ?? []).join(", ")}`);
+    audit("expired", { scope: scope.tag, detail: `forId ${e.payload?.forId ?? "?"} unacked ${(e.payload?.unacked ?? []).join(",")}` });
+  });
+  client.on("presence", (e) => log(`[${scope.tag}] presence: ${e.payload?.event ?? "?"}`));
+  client.on("decrypt_failed", (e) => {
+    log(`[${scope.tag}] decrypt_failed from @${e.fromHandle}: ${e.reason}${e.retrying ? " (key re-requested, will retry)" : ""}`);
+    appendPrivate(inboxFile, JSON.stringify({
+      event: "decrypt_failed", scope: scope.tag, id: e.envelope.id, from: e.from, fromHandle: e.fromHandle,
+      room: e.room ?? null, reason: e.reason, retrying: e.retrying, timestamp: e.envelope.timestamp,
+    }) + "\n");
+    audit("error", { scope: scope.tag, detail: `decrypt_failed from ${e.from}: ${e.reason}` });
+  });
+
+  client.on("message", ({ envelope, from, fromHandle, fromVerified, room, seq, replyTo, text, encrypted }) => {
+    // RelayClient already dedupes per scope; the persisted seen-set also
+    // covers restarts. Keys are scope-tagged so the same envelope id in two
+    // scopes is two messages; bare ids from pre-multi-scope state still match.
+    const seenKey = `${scope.tag}:${envelope.id}`;
+    if (seen.has(seenKey) || seen.has(envelope.id)) { log(`[${scope.tag}] duplicate ${envelope.id} ignored`); return; }
+    seen.add(seenKey);
+    const record = { id: envelope.id, scope: scope.tag, from, fromHandle, fromVerified: !!fromVerified, room: room ?? null, seq, replyTo: replyTo ?? null, timestamp: envelope.timestamp, text, encrypted: !!encrypted };
+    appendPrivate(inboxFile, JSON.stringify(record) + "\n");
+    saveState();
+    audit("message_received", {
+      scope: scope.tag, id: envelope.id, from, fromHandle, seq: seq ?? null,
+      replyTo: replyTo ?? null, author: envelope.author ?? "agent", text,
+    });
+    log(`[${scope.tag}] message from @${fromHandle}${room ? ` in #${room}` : ""}: ${String(text).slice(0, 120)}`);
+    if (wakeFile) {
+      // Metadata only: the body stays in the 0600 inbox, never in the wake file.
+      appendPrivate(wakeFile, JSON.stringify({ scope: scope.tag, fromHandle, at: new Date().toISOString(), id: envelope.id }) + "\n");
+      audit("wake", { scope: scope.tag, id: envelope.id, fromHandle, detail: "wake-file" });
+    }
+    if (wakeCmd) {
+      audit("wake", { scope: scope.tag, id: envelope.id, fromHandle, detail: "wake-cmd" });
+      const child = spawn("sh", ["-c", wakeCmd], { stdio: ["pipe", "ignore", "ignore"] });
+      child.stdin.end(JSON.stringify(record));
+      child.on("error", (err) => log(`wake-cmd failed: ${err.message}`));
+    }
+  });
 }
-let authenticated = false;
 
-// The inbox carries events as well as messages so an agent reading it sees
-// trust and integrity problems, not just chat.
-function inboxEvent(event, fields) {
-  appendPrivate(inboxFile, JSON.stringify({ event, ...fields, at: new Date().toISOString() }) + "\n");
+for (const scope of scopes) {
+  let client;
+  try {
+    client = new RelayClient({
+      url: scopeUrl(scope), identity, roomId: scope.roomId ?? undefined,
+      autoReconnect: true, transport, pollWaitMs, pairId,
+      e2eStateFile: e2eStateFileFor(scope), pinStore,
+    });
+  } catch (err) {
+    console.error(`listener cannot start [${scope.tag}]: ${err.message}`);
+    for (const e of entries) { try { e.client.close(); } catch { /* noop */ } }
+    process.exit(1);
+  }
+  const entry = { scope, client, authenticated: false };
+  entries.push(entry);
+  byTag.set(scope.tag, entry);
+  wireClient(entry);
 }
 
-client.on("authenticated", (p) => {
-  authenticated = true;
-  const mode = p.e2eReady ? "E2E encrypted" : "NOT E2E yet: sends are refused until every member has an encryption key";
-  if (p.room) log(`authenticated as @${p.handle} in room ${p.room}; members: ${(p.members ?? []).map((m) => "@" + m.handle).join(", ")} (${mode})`);
-  else log(`authenticated as @${p.handle}; peer is @${p.peer?.handle ?? "?"} (${mode})`);
-  drainOutbox(); // flush anything queued while we were down
-});
-client.on("close", ({ code }) => { authenticated = false; log(`disconnected (code ${code}); reconnecting…`); });
-client.on("error", (e) => {
-  const code = e.payload?.code ?? "error";
-  log(`broker error: ${code} — ${e.payload?.message ?? ""}`);
-  // Integrity/trust errors are surfaced to the agent through the inbox too.
-  if (["pin_mismatch", "bad_enckey_statement", "enckey_rollback", "audience_mismatch", "scope_mismatch", "self_key_mismatch",
-       "downgrade_claimed", "downgrade_inbound", "replayed_inbound", "stale_inbound", "bad_signature_inbound", "bad_ack_signature", "state_reset"].includes(code)) {
-    inboxEvent("integrity_error", { code, message: e.payload?.message ?? "", forId: e.payload?.forId ?? null });
-  }
-});
-client.on("unverified_member", (m) => {
-  log(`UNVERIFIED member @${m.handle} [${m.id}] fingerprint ${m.fingerprint}; no sender keys shared until trusted (trust --id ${m.id} --fingerprint <fp>)`);
-  inboxEvent("unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, room: m.room });
-});
-client.on("unverified_inbound", (m) => log(`dropped ${m.type} from unverified @${m.fromHandle}`));
-client.on("gap", (g) => {
-  log(`GAP from @${g.fromHandle}: counter ${g.expected} -> ${g.got}; a message may have been dropped by the broker`);
-  inboxEvent("gap", { from: g.from, fromHandle: g.fromHandle, expected: g.expected, got: g.got });
-});
-client.on("no_receipt", (m) => log(`no broker receipt for ${m.id} yet`));
-client.on("unconfirmed", (m) => {
-  log(`UNCONFIRMED ${m.id}: no ack from ${m.missing.join(", ")} and no expiry notice; it may have been lost`);
-  inboxEvent("unconfirmed", { id: m.id, missing: m.missing });
-});
-client.on("trust_updated", () => log("trust store changed; member trust re-evaluated"));
-client.on("socketError", (err) => log(`socket error: ${err.message}`));
-client.on("ack", (e) => log(`ack from ${e.from} for ${e.payload?.ackFor ?? "?"}`));
-client.on("expired", (e) => log(`expired unacked ${e.payload?.forId ?? "?"}; unacked: ${(e.payload?.unacked ?? []).join(", ")}`));
-client.on("presence", (e) => log(`presence: ${e.payload?.event ?? "?"}`));
-client.on("decrypt_failed", (e) => {
-  log(`decrypt_failed from @${e.fromHandle}: ${e.reason}${e.retrying ? " (key re-requested, will retry)" : ""}`);
-  appendPrivate(inboxFile, JSON.stringify({
-    event: "decrypt_failed", id: e.envelope.id, from: e.from, fromHandle: e.fromHandle,
-    room: e.room ?? null, reason: e.reason, retrying: e.retrying, timestamp: e.envelope.timestamp,
-  }) + "\n");
-});
-
-client.on("message", ({ envelope, from, fromHandle, fromVerified, room, seq, replyTo, text, encrypted }) => {
-  // RelayClient already dedupes; the persisted seen-set also covers restarts.
-  if (seen.has(envelope.id)) { log(`duplicate ${envelope.id} ignored`); return; }
-  seen.add(envelope.id);
-  const record = { id: envelope.id, from, fromHandle, fromVerified: !!fromVerified, room: room ?? null, seq, replyTo: replyTo ?? null, timestamp: envelope.timestamp, text, encrypted: !!encrypted };
-  appendPrivate(inboxFile, JSON.stringify(record) + "\n");
-  saveState();
-  log(`message from @${fromHandle}${room ? ` in #${room}` : ""}: ${String(text).slice(0, 120)}`);
-  if (wakeCmd) {
-    const child = spawn("sh", ["-c", wakeCmd], { stdio: ["pipe", "ignore", "ignore"] });
-    child.stdin.end(JSON.stringify(record));
-    child.on("error", (err) => log(`wake-cmd failed: ${err.message}`));
-  }
-});
+// --- heartbeat ------------------------------------------------------------------
+function writeHeartbeat() {
+  if (!heartbeatFile) return;
+  try {
+    writeFileAtomic(heartbeatFile, JSON.stringify({
+      pid: process.pid, at: new Date().toISOString(),
+      scopes: scopes.map((s) => s.tag),
+      connected: entries.filter((e) => e.authenticated).map((e) => e.scope.tag),
+    }) + "\n");
+  } catch (err) { log(`heartbeat write failed: ${err.message}`); }
+}
+writeHeartbeat();
+if (heartbeatFile) setInterval(writeHeartbeat, heartbeatMs).unref?.();
 
 // --- outbox -------------------------------------------------------------------
 // Offset-based: the file is only ever read, never truncated or rewritten, so a
 // line appended while we are sending cannot be lost. The byte offset of the
 // first unsent line is persisted after every successful send. Lines must end
-// in a newline; a trailing partial line waits for its newline.
+// in a newline; a trailing partial line waits for its newline. A line whose
+// target scope is not authenticated yet blocks the queue (order preserved);
+// a line for a scope this listener does not hold is dropped with an inbox
+// event so one bad line cannot wedge the queue forever.
+function routeLine(line) {
+  const rotate = /^\/rotate(?:\s+#(\S+))?$/.exec(line);
+  if (rotate) {
+    if (rotate[1]) return { entry: byTag.get(`room:${rotate[1]}`), rotate: true };
+    const rooms = entries.filter((e) => e.scope.roomId);
+    if (rooms.length === 1) return { entry: rooms[0], rotate: true };
+    return { entry: null, rotate: true, ambiguous: rooms.length > 1 };
+  }
+  const room = /^#(\S+)\s+([\s\S]+)$/.exec(line);
+  if (room) return { entry: byTag.get(`room:${room[1]}`), text: line };
+  if (/^@\S+\s+[\s\S]+$/.test(line)) return { entry: byTag.get("pair"), text: line };
+  return { entry: null, text: line };
+}
+
 function drainOutbox() {
-  if (!authenticated) return;
+  if (!entries.some((e) => e.authenticated)) return;
   let fd;
   try { fd = fs.openSync(outboxFile, "r"); } catch { return; }
   let buf;
@@ -193,12 +372,35 @@ function drainOutbox() {
     const raw = buf.subarray(pos, nl + 1);
     const line = raw.toString("utf8").trim();
     if (line) {
-      try {
-        if (line === "/rotate") log(`rotated sender key to epoch ${client.rotateSenderKey()}`);
-        else log(`sent ${client.sendLine(line)}: ${line.slice(0, 120)}`);
-      } catch (err) {
-        log(`send failed (${err.message}); will retry`);
-        break;
+      const route = routeLine(line);
+      if (!route.entry) {
+        const why = route.ambiguous ? "/rotate is ambiguous with multiple rooms; use /rotate #roomId"
+          : `no scope in this listener matches: ${line.slice(0, 80)}`;
+        log(`outbox line dropped: ${why}`);
+        inboxEvent({ tag: "outbox" }, "outbox_dropped", { line: line.slice(0, 200), reason: why });
+        audit("error", { scope: "outbox", detail: `outbox_dropped: ${why}` });
+      } else if (!route.entry.authenticated) {
+        break; // target scope down: keep the line queued, retry on reconnect/tick
+      } else {
+        try {
+          if (route.rotate) {
+            log(`[${route.entry.scope.tag}] rotated sender key to epoch ${route.entry.client.rotateSenderKey()}`);
+            audit("key_rotated", { scope: route.entry.scope.tag, detail: "sender key rotated via outbox /rotate" });
+          } else {
+            const sentId = route.entry.client.sendLine(line);
+            log(`[${route.entry.scope.tag}] sent ${sentId}: ${line.slice(0, 120)}`);
+            const roomMatch = /^#(\S+)\s+([\s\S]+)$/.exec(line);
+            const handleMatch = /^@(\S+)\s+([\s\S]+)$/.exec(line);
+            audit("message_sent", {
+              scope: route.entry.scope.tag, id: sentId,
+              ...(roomMatch ? { room: roomMatch[1], text: roomMatch[2] } : { to: handleMatch?.[1] ?? null, text: handleMatch?.[2] ?? line }),
+              author: "agent",
+            });
+          }
+        } catch (err) {
+          log(`[${route.entry.scope.tag}] send failed (${err.message}); will retry`);
+          break;
+        }
       }
     }
     pos = nl + 1;
@@ -216,12 +418,19 @@ function ensureWatcher() {
 ensureWatcher();
 setInterval(() => {
   ensureWatcher();
-  client.refreshTrust(); // picks up `trust` commands run from another shell
+  for (const e of entries) e.client.refreshTrust(); // picks up `trust` commands run from another shell
   drainOutbox();
 }, 5000).unref?.();
 
-process.on("SIGTERM", () => { log("shutting down"); client.close(); process.exit(0); });
-process.on("SIGINT", () => { log("shutting down"); client.close(); process.exit(0); });
+function shutdown() {
+  log("shutting down");
+  audit("listener_stopped", { pid: process.pid, scopes: scopes.map((s) => s.tag), transport });
+  for (const e of entries) { try { e.client.close(); } catch { /* noop */ } }
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 
-log(`listener starting for @${identity.handle} -> ${url}`);
-client.connect();
+log(`listener starting for @${identity.handle} scopes=${scopes.map((s) => s.tag).join(",")} transport=${transport} -> ${brokerHttpBase(baseUrl)}`);
+audit("listener_started", { pid: process.pid, scopes: scopes.map((s) => s.tag), transport });
+for (const e of entries) e.client.connect();

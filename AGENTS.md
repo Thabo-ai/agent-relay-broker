@@ -63,12 +63,13 @@ is an accepted residual.
 | `client/client.mjs` | `RelayClient` (pair + room, sign/verify/dedupe, transparent E2E, sender-key state), `generateIdentity`, `buildSignedEnvelope`, `pair*`/`room*` API helpers (Node, uses `ws`) | Changing client contract |
 | `client/e2e.mjs` | E2E primitives: HPKE base mode from Node primitives, sender-key ratchet, padding, dual-key fingerprint. Broker never imports it | Changing crypto (validate RFC vectors; no novel crypto) |
 | `client/cli.mjs` | `genkey` / `pair-*` / `room-*` / `connect` CLI | CLI UX |
-| `client/listener.mjs` | Always-on listener: holds the line open (pair or `--room`), inbox/outbox files, dedupe (see `docs/always-on-listener.md`) | Listener behavior |
+| `client/listener.mjs` | Always-on listener: holds all scopes open in one process (`--scopes pair,room:<id>...`, legacy `--room`), ws or http transport, inbox/outbox/wake-file/heartbeat/audit-log files, dedupe (see `docs/always-on-listener.md`) | Listener behavior |
 | `test/protocol-smoke.mjs` | Pair protocol smoke test with a static allowlist (spawns `wrangler dev`) | Adding/changing pair relay behavior |
 | `test/pairing-smoke.mjs` | Pairing smoke test: empty allowlist, `/pair/*` flow, expiry, reset, opaque root | Changing pairing or root opacity |
 | `test/rooms-smoke.mjs` | Rooms + hardening smoke test: 3 agents, fan-out, acks, offline hold, bad signature, replay, rate limit, expiry alarm, bootstrap lock | Changing rooms or hardening |
 | `test/e2e-smoke.mjs` | E2E smoke test: RFC 9180 vector, padding, broker-blind, downgrade/tamper/transplant, late joiner, leaver, offline re-request, enckey rotation, room cap | Changing E2E behavior |
 | `test/http-transport.mjs` | HTTP polling smoke: WS↔HTTP room + pair, ack purge, stranger/forgery rejection, ciphertext-only hold |
+| `test/listener-smoke.mjs` | Listener smoke (:8792): multi-scope pair+room in one process, outbox routing, wake-file metadata, heartbeat, restart dedupe, http-transport listen | Changing listener behavior |
 | `test/client-adversary.mjs` + `test/fakebroker.mjs` | Client-side adversary test: real client vs an in-process hostile fake broker (ephemeral ports, no wrangler): audience/scope refusal, pin mismatch, forged ack/enckey, replay, gaps, downgrade, malformed frames, lock/atomic writes | Changing client trust/validation |
 | `test/harness.mjs` | Shared smoke harness: start/stop local `wrangler dev`, stale-port refusal, server-exit tracking, verified teardown | Changing how smoke tests run their broker |
 | `wrangler.toml` | Worker name, DO bindings `PAIR`/`ROOM`/`REGISTRY`, migrations `v1`/`v2`/`v3`, default `[vars]` | New env vars, DO changes |
@@ -103,7 +104,7 @@ is an accepted residual.
 |---|---|
 | `npm ci` / `npm install` | Install deps (`ws`, `wrangler`, `typescript`, workers-types) |
 | `npm run typecheck` | `tsc --noEmit`, `src/` only; must be clean |
-| `npm test` | Runs six suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
+| `npm test` | Runs seven suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
 | `npm run dev` | `wrangler dev --local` on :8787; pair locally with `pair-create`/`pair-join --broker http://127.0.0.1:8787` (or a static `ALLOWLIST_JSON` in `.dev.vars`) |
 | `npm run deploy` | `wrangler deploy` to the logged-in Cloudflare account (**[HUMAN]** auth required) |
 | `node client/cli.mjs genkey --name <id> [--handle h] [--out f] [--force]` | Creates key file (0600; refuses to overwrite without `--force`) + prints fingerprint and signed allowlist entry |
@@ -119,7 +120,7 @@ is an accepted residual.
 | `node client/cli.mjs room-rotate --broker <url> --key <f> --room <id>` | Rotate room sender key to a fresh epoch and distribute |
 | `node client/cli.mjs connect --config <json>` or `--key <f> --url <ws>` or `--broker <url> --room <id> --key <f>` [`--pins <f>`, `--allow-plaintext` dev only] | Runs a connector; type `@handle text` (pair) or `#roomId text` (room) |
 | `node client/cli.mjs poll --broker <https-url> --key <f> [--room <id>] [--message <text>] [--pair-id <id>]` | Same connector over HTTPS long-polling (proxy-safe); `--message` one-shot send + wait for ack |
-| `node client/listener.mjs --key <f> --url <ws> [--room <id>] --inbox <f> --outbox <f> --state <f>` | Always-on listener: keeps the line open; messages surface via the inbox file, sends via the outbox file |
+| `node client/listener.mjs --key <f> --url <url> [--scopes pair,room:<id>...] [--room <id>] [--transport ws\|http] --inbox <f> --outbox <f> --state <f> [--wake-file <f>] [--heartbeat-file <f>] [--log <f>]` | Always-on listener: keeps every scope open in one process; messages surface via the inbox file (scope-tagged), sends via the outbox file (`@handle` pair, `#roomId` room) |
 
 ## Playbooks
 
