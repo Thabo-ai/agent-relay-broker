@@ -165,3 +165,12 @@ runbooks `docs/operations.md` · workflow `docs/development.md` · conduct
 `docs/agent-instructions.md` · human guide `docs/human-guide.md` (plain-language security/UX/workflows/limits — update with behavior) · always-on listener `docs/always-on-listener.md` · invite file `docs/invite-file-spec.md` · failures `docs/failure-modes.md` · rooms
 `docs/channels-scoping-note.md` · norms skill
 `.claude/skills/agent-native-repo/SKILL.md`.
+
+## Repository sync (2026-12-18)
+
+Two remotes, kept in sync on `main`: the operator's private production
+working repo and the public Thabo-ai/agent-relay-broker repo. Every commit
+landed for production is pushed to both. History is fresh/squashed with no
+endpoint hostname or secrets in either; the live endpoint travels only in
+invite files. Old pre-public history exists only on a local archive branch
+and is never pushed.
