@@ -271,7 +271,7 @@ try {
   const dave = generateIdentity("dave", "dave");
   const invite3 = await roomInvite(BASE, alice, ROOM);
   await roomJoin(BASE, dave, ROOM, invite3.code);
-  const daveR = mkRoom(dave);
+  const daveR = mkRoom(dave, { decryptStuckMs: 300 });
   await daveR.connect();
   await sleep(600);
   // Unverified new member: nobody has trusted dave yet, so no sender key flows to dave.
@@ -287,6 +287,14 @@ try {
   // ...explicit opt-in still allows excluding unverified members.
   aliceR.sendToRoom(secretForTrusted, { allowUnverifiedMembers: true });
   await bobGotTrusted;
+  // F4: dave cannot decrypt (unverified, no bundle); stuck escalation fires
+  // on his side and notifies alice as sender.
+  const stuckP = waitFor(daveR, "decrypt_stuck", (e) => e.from === "alice");
+  const peerStuckP = waitFor(aliceR, "peer_decrypt_stuck", (e) => e.from === "dave");
+  await stuckP;
+  record("F4 decrypt_stuck escalates on receiver after bounded wait", true);
+  await peerStuckP;
+  record("F4 peer_decrypt_stuck notifies sender", true);
   await sleep(500);
   record("new room member is surfaced as unverified and receives no sender key until trusted",
     unverifiedSeen && !daveReadEarly && aliceR.ownSenderKey.distributedTo.every((id) => id !== "dave"),

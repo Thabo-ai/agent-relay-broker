@@ -594,6 +594,7 @@ export class RelayClient extends EventEmitter {
     pollWaitMs = 20_000,
     pairId = "default-pair",
     clientVersion = CLIENT_VERSION,
+    decryptStuckMs = 60_000, // F4: escalate undecryptable cached mail after this long
   }) {
     super();
     this.roomId = roomId ?? (/\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/relay/.exec(url)?.[1] ?? null);
@@ -614,6 +615,8 @@ export class RelayClient extends EventEmitter {
     this.pollWaitMs = pollWaitMs;
     this.pairId = pairId;
     this.clientVersion = clientVersion; // null = announce nothing (legacy)
+    this.decryptStuckMs = decryptStuckMs;
+    this.decryptStuckTimers = new Map();
     this.upgradeRequired = null; // UpgradeRequiredError once broker rejects our version
     this.httpReady = false;
     this.httpOutbox = [];
@@ -990,15 +993,15 @@ export class RelayClient extends EventEmitter {
     return true;
   }
 
-  #requestKey(memberId, epoch = null) {
+  #requestKey(memberId, epoch = null, reason = null) {
     const member = this.members.get(memberId);
     if (!member?.verified) return; // never solicit keys from unverified members
     const now = Date.now();
-    if (now - (this.lastKeyRequestAt.get(memberId) ?? 0) < 5000) return;
+    if (!reason && now - (this.lastKeyRequestAt.get(memberId) ?? 0) < 5000) return;
     this.lastKeyRequestAt.set(memberId, now);
     const envlp = buildSignedEnvelope(this.identity, {
       to: memberId, destination: memberId, room: this.roomId, type: "key_request", v: 3,
-      payload: { room: this.roomId, sender: memberId, epoch },
+      payload: { room: this.roomId, sender: memberId, epoch, ...(reason ? { reason } : {}) },
     });
     this.#sendBestEffort(envlp);
   }
@@ -1547,8 +1550,10 @@ export class RelayClient extends EventEmitter {
       this.#emitError("unknown_sender_inbound", `inbound ${envlp.type} from ${envlp.from}, who is not a known member; dropped`, envlp.id);
       return;
     }
-    if (!sender.verified) {
+    if (!sender.verified && envlp.type !== "key_request") {
       // Not trusted yet (pair or room): no content accepted before ceremony.
+      // key_request is exempt so F4 decrypt_stuck notices reach the sender
+      // (signature still verified below; no key flows to unverified members).
       this.emit("unverified_inbound", { from: envlp.from, fromHandle: sender.handle, fingerprint: sender.fingerprint, safetyCode: safetyCode(sender.fingerprint), type: envlp.type, id: envlp.id });
       return;
     }
@@ -1627,6 +1632,24 @@ export class RelayClient extends EventEmitter {
     if (this.pendingDecrypt.size >= PENDING_DECRYPT_CAP) this.pendingDecrypt.delete(this.pendingDecrypt.keys().next().value);
     this.pendingDecrypt.set(envlp.id, envlp);
     this.#saveE2eState(); // acked frames are gone from the broker: keep the ciphertext across a restart
+    // F4 self-heal escalation: key re-request already fired; if the mail is
+    // still undecryptable after decryptStuckMs, surface loudly on this side
+    // and notify the sender (key_request reason=decrypt_stuck) instead of a
+    // silent ack that looks like success.
+    if (!this.decryptStuckTimers.has(envlp.id)) {
+      const timer = setTimeout(() => {
+        this.decryptStuckTimers.delete(envlp.id);
+        if (!this.pendingDecrypt.has(envlp.id)) return; // healed meanwhile
+        this.emit("decrypt_stuck", {
+          envelope: envlp, from: envlp.from, fromHandle: this.#handleOf(envlp.from),
+          room: envlp.room ?? this.roomId ?? null, reason: "missing_sender_key",
+          stuckMs: this.decryptStuckMs,
+        });
+        if (this.roomId) this.#requestKey(envlp.from, envlp.payload?.epoch, "decrypt_stuck");
+      }, this.decryptStuckMs);
+      timer.unref?.();
+      this.decryptStuckTimers.set(envlp.id, timer);
+    }
   }
 
   /** After (re)connect: retry cached ciphertext (e.g. loaded from the state file) whose sender key may now be known. */
@@ -1793,6 +1816,15 @@ export class RelayClient extends EventEmitter {
     const p = envlp.payload && typeof envlp.payload === "object" ? envlp.payload : {};
     if (p.sender !== this.identity.id || !this.ownSenderKey) return;
     const requester = this.members.get(envlp.from);
+    // F4 sender notice fires even when requester is unverified here: that is
+    // exactly the pinning gap the owner needs to see. Key still never flows.
+    if (p.reason === "decrypt_stuck") {
+      this.emit("peer_decrypt_stuck", {
+        from: envlp.from, fromHandle: this.#handleOf(envlp.from),
+        room: this.roomId, epoch: p.epoch ?? null,
+        requesterVerified: this.#isEligible(requester),
+      });
+    }
     if (!this.#isEligible(requester)) return; // unverified members never receive our sender key
     if (this.ownSenderKey.members.includes(envlp.from)) {
       this.#sendKeyBundle(requester);

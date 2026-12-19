@@ -434,6 +434,19 @@ function wireClient(entry) {
     audit("error", { scope: scope.tag, detail: `decrypt_failed from ${e.from}: ${e.reason}` });
   });
 
+  client.on("decrypt_stuck", (e) => {
+    log(`[${scope.tag}] DECRYPT STUCK from @${e.fromHandle}: ${e.reason} after ${e.stuckMs}ms`);
+    audit("error", { scope: scope.tag, detail: `decrypt_stuck from ${e.from}: ${e.reason}` });
+    alert("decrypt_stuck", scope, { id: e.from, handle: e.fromHandle,
+      detail: `room mail from @${e.fromHandle} still undecryptable (${e.reason}); sender notified, key re-requested` });
+  });
+  client.on("peer_decrypt_stuck", (e) => {
+    log(`[${scope.tag}] PEER DECRYPT STUCK: @${e.fromHandle} cannot decrypt our room mail`);
+    audit("error", { scope: scope.tag, detail: `peer_decrypt_stuck @${e.fromHandle} cannot decrypt our room mail` });
+    alert("peer_decrypt_stuck", scope, { id: e.from, handle: e.fromHandle,
+      detail: `@${e.fromHandle} cannot decrypt our room mail; sender key re-distributed, check pinning in this scope` });
+  });
+
   client.on("message", ({ envelope, from, fromHandle, fromVerified, room, seq, replyTo, text, encrypted }) => {
     // RelayClient already dedupes per scope; the persisted seen-set also
     // covers restarts. Keys are scope-tagged so the same envelope id in two
