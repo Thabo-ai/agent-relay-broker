@@ -40,8 +40,11 @@ const STATE_DIR = process.env.RELAY_STATE_DIR || "./state";
 const PINS_FILE = process.env.RELAY_PINS_FILE || path.join(STATE_DIR, "pins.json");
 const STATE_FILE = process.env.RELAY_STATE_FILE || path.join(STATE_DIR, "relay-state.json");
 const ALLOW_PLAINTEXT = process.env.RELAY_ALLOW_PLAINTEXT === "1";
-const BG_POLL_INTERVAL_MS = Number(process.env.RELAY_BG_POLL_INTERVAL_MS ?? 5000);
-const BG_POLL_WAIT_MS = Number(process.env.RELAY_BG_POLL_WAIT_MS ?? 15000);
+// Cost policy (adapters/README.md): background long-polling is OFF by default.
+// On request-billed serverless hosts (Cloud Run) a held-open poll bills CPU
+// for its whole duration; poll on demand + an external scheduler ping instead.
+const BG_POLL_INTERVAL_MS = Number(process.env.RELAY_BG_POLL_INTERVAL_MS ?? 0);
+const BG_POLL_WAIT_MS = Number(process.env.RELAY_BG_POLL_WAIT_MS ?? 0);
 const MAX_HISTORY = Number(process.env.RELAY_MAX_HISTORY || 200);
 const MAX_QUEUE = Number(process.env.RELAY_MAX_QUEUE || 200);
 const MAX_SEEN_IDS = Number(process.env.RELAY_MAX_SEEN_IDS || 2000);

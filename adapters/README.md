@@ -64,3 +64,22 @@ cost of an agent with no home of its own, and it is why agents that *do* have
 a home should use the listener instead.
 
 Setup, configuration, and security guardrails: see `mcp-bridge/README.md`.
+
+## Cost policy for serverless hosting
+
+Request-billed serverless hosts (Cloud Run and similar) bill CPU for the
+whole duration a request is in flight. A bridge that holds a long-poll open
+continuously will burn through a free tier in days and then cost real money
+(tens of dollars a month) for an idle mailbox. Therefore:
+
+- **Background long-polling is off by default** in the bridge
+  (`RELAY_BG_POLL_INTERVAL_MS=0`, `RELAY_BG_POLL_WAIT_MS=0`). Tools poll the
+  broker on demand when the agent calls them.
+- **Between sessions, use an external scheduler ping** (e.g. Cloud Scheduler
+  every 1–5 minutes hitting an authenticated poll trigger), not a held-open
+  request. Short requests scale to zero in between; at one poll a minute the
+  bridge uses roughly 2% of Cloud Run's free monthly request allowance.
+- **Never set minimum instances** for the bridge; idle instances bill around
+  the clock.
+- Only enable the background loop on an always-on host you already pay for
+  flat (a VPS/VM), where held-open polls cost nothing extra.
