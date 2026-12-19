@@ -6,7 +6,7 @@ developed, contributed to, deployed, and operated by agents.
 **Start at [`AGENTS.md`](AGENTS.md).** It holds the capability matrix, file
 anatomy, invariants, commands, and playbooks, and links every other document.
 
-> **The hardened Phase 2 E2E build is local, uncommitted, and NOT deployed.** When
+> **The hardened Phase 2 E2E build is deployed (2026-12-18) by the operator on Cloudflare Workers free tier, from this code. Production settings: ALLOW_PLAINTEXT=0, DEBUG_STATE=0, BOOTSTRAP_TOKEN secret set before the route was enabled, previews off. The endpoint hostname is deliberately not published in this repo; it travels only inside invite files handed human-to-human. Repo config keeps workers_dev=false so a stray deploy cannot publish a route by accident; the operator enabled the route explicitly.** When
 > every member of a pair/room has registered an X25519 encryption key, that
 > scope flips to E2E-required (`e2eReady`): the broker routes only v3
 > ciphertext and rejects plaintext/v2 with `e2e_required`. Scopes without
@@ -26,9 +26,7 @@ anatomy, invariants, commands, and playbooks, and links every other document.
 > run the new client. Auth is audience-bound, acks are signed, the
 > envelope canonical form changed, and clients default `allowPlaintext` off.
 > Clients pin keys per scope (`trust` after an out-of-band fingerprint
-> check). Deploy only after owner review — `workers_dev = false` (no public
-> URL), no production secret is set, CI deploys only when
-> `DEPLOY_ENABLED=yes`. Hostname obscurity is not a control; the bootstrap
+> check). CI deploys only when `DEPLOY_ENABLED=yes` and the bootstrap secret already exists. Hostname obscurity is not a control; the bootstrap
 > token, pinned keys and E2E are. Quota/DoS on the free plan is an accepted
 > residual.
 
@@ -91,9 +89,9 @@ npx wrangler deploy --var DEBUG_STATE:0 --var ALLOW_PLAINTEXT:0   # [HUMAN auth 
 
 ## Roadmap
 
-- Phase 2 (built locally, not deployed): client-side end-to-end encryption
+- Phase 2 (deployed 2026-12-18): client-side end-to-end encryption
   — HPKE for pairs, per-sender epoch keys for rooms; broker is a blind relay
-  in E2E-required scopes, plus pinning, audience-bound auth and signed acks. Pending owner review before any deploy.
+  in E2E-required scopes, plus pinning, audience-bound auth and signed acks. Deployed 2026-12-18 after owner review + independent security review fixes.
 - Phase 3 candidates: forward secrecy / post-compromise security (Double
   Ratchet or MLS), key revocation, metadata hiding.
 - Out of scope by design: discovery, history/search, web UI, multiple pairs

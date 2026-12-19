@@ -89,3 +89,8 @@ delivery is at-least-once with signed acks, offline hold is best-effort
 (~10 minutes), and each side's own transcript is the record. No forward
 secrecy in the current design: a stolen key file exposes held/future
 traffic until keys rotate.
+
+
+## Verification format (canonical)
+
+The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The console words + digits safety code is a human-friendly presentation of the same fingerprint for reading aloud; when the two ever disagree, the colon-hex fingerprint wins. For a first trial, compare colon-hex fingerprints out-of-band.

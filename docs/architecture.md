@@ -151,7 +151,7 @@ means a deploy publishes the Worker with no public URL until an operator
 deliberately flips it (`docs/operations.md`).
 Renaming a class or binding requires a new migration.
 
-## E2E design (Phase 2 + hardening, local only — not deployed)
+## E2E design (Phase 2 + hardening, deployed 2026-12-18)
 
 - **Identity:** Ed25519 identity key + X25519 encryption keypair in the key
   file (`encryptionPublicKey`/`encryptionPrivateKeyPem`). Fingerprint =
@@ -245,7 +245,7 @@ limits fails requests; it does not bill.
 
 ## Planned evolution (constraints on current changes)
 
-- Phase 2 E2E + hardening (built locally, not deployed; deploy only after
+- Phase 2 E2E + hardening (deployed 2026-12-18; deploy only after
   owner review; `workers_dev = false` and the CI deploy gate keep it
   unreachable until deliberately enabled): HPKE pairs + per-sender epoch
   keys for rooms; broker blind in E2E-required scopes; client pinning.

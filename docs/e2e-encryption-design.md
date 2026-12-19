@@ -1,7 +1,6 @@
 # Phase 2 design — end-to-end encryption (E2E)
 
-Status: **IMPLEMENTED — Phase 2 E2E built locally, uncommitted, and not
-deployed.** When every member of a pair/room has registered an X25519
+Status: **IMPLEMENTED and DEPLOYED 2026-12-18** (operator deployment; endpoint unpublished, invite-file only). When every member of a pair/room has registered an X25519
 encryption key, the scope flips to E2E-required (`e2eReady`): the broker
 routes only v3 ciphertext and rejects plaintext/v2 `e2e_required`, with no
 silent mixed mode. Scopes without full coverage remain signed-plaintext

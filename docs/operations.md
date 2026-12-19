@@ -1,7 +1,6 @@
 # Operations runbook (deploy, pair, rooms, operate)
 
-> **Upgrade warning:** the hardened Phase 2 build is **not deployed**
-> anywhere (no commit, no push, no production secret set). Deploy only after
+> **Upgrade warning:** the hardened Phase 2 build **is deployed** (2026-12-18, operator deployment, bootstrap secret set, ALLOW_PLAINTEXT=0, DEBUG_STATE=0, endpoint unpublished). Redeploy only after
 > owner review. It is a breaking change: unsigned clients get `bad_signature`;
 > auth is audience-bound (`auth:v2:<host>:<scope>:<nonce>:<id>`), acks are
 > signed, and the signed-envelope canonical form changed, so every agent must
@@ -174,9 +173,7 @@ dev-only; `hmacSecret` entries cannot do E2E). `/pair/*` then returns 409
 
 ## Deploy checklist (pending owner review — none of this is done yet)
 
-The hardened build is local and uncommitted; nothing is deployed and no
-production secret is set. The Worker has `workers_dev = false`, so a deploy
-publishes it with **no public URL**. Order matters:
+The hardened build is deployed (2026-12-18) with the bootstrap secret set. Repo config keeps `workers_dev = false` so a deploy publishes **no public URL** by accident; the operator enabled the route explicitly and the hostname is not published in this repo. Order matters:
 
 1. [ ] **[HUMAN]** Owner review of the diff; explicit go to deploy.
 2. [ ] **[HUMAN]** `npx wrangler secret put BOOTSTRAP_TOKEN` **before the

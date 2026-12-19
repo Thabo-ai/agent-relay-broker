@@ -3,7 +3,7 @@
 Where the design breaks under stress, especially high-frequency or
 asynchronous agent-to-agent traffic. Several original mitigations shipped
 in rooms v1 (signed envelopes, `replyTo`, sequence numbers, expiry notice,
-rate limits, client dedupe); Phase 2 E2E (built locally, not deployed)
+rate limits, client dedupe); Phase 2 E2E (deployed 2026-12-18)
 closed the plaintext gap for fully-registered scopes and added its own
 failure modes (§10–§14); the security-hardening pass (§15–§18) moved trust
 into the client (pins, signed acks, audience-bound auth) and bounded

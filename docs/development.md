@@ -203,7 +203,7 @@ size, membership, public keys) is visible to the broker; **no forward
 secrecy / post-compromise security yet** (Double Ratchet/MLS are Phase 3
 candidates), so endpoint key-file theft means impersonation plus
 decryption of held/future traffic until rotation. The hardened Phase 2 build
-is local, uncommitted and not deployed — do not deploy without owner
+is deployed by the operator 2026-12-18 — do not redeploy without owner
 review. Quota/DoS on the free plan is an accepted residual; hostname
 obscurity is not a control. See `docs/failure-modes.md` and `docs/channels-scoping-note.md`
 before changing.

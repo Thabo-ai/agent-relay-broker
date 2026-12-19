@@ -1,8 +1,8 @@
 # Broker channels (rooms) — scoping note (Nov 25, 2026)
 
-Status: **BUILT as rooms v1** (local, uncommitted at time of writing),
+Status: **BUILT as rooms v1** (deployed 2026-12-18),
 together with the easy hardening pack; **Phase 2 E2E sender keys are now
-also built locally, uncommitted, and not deployed** (see "Phase 2 E2E"
+also deployed 2026-12-18** (see "Phase 2 E2E"
 below). This note is kept as design history; `docs/protocol.md` is the
 authoritative spec for what shipped, and
 `docs/e2e-encryption-design.md` records the E2E design and deviations.
@@ -34,7 +34,7 @@ Extend the broker from a 1:1 dumb pipe to a headless room: any message tagged to
   invites/sequence counters only. Message content stays in-memory, purged
   on all-ack/TTL. (KV was rejected for hot coordination, as scoped.)
 
-## Phase 2 E2E (built locally, uncommitted, not deployed)
+## Phase 2 E2E (deployed 2026-12-18)
 
 - **Per-sender epoch keys, as scoped:** each member holds a sender key per
   room per epoch, ratcheted per message (HMAC chain), distributed to
@@ -95,5 +95,5 @@ Phase 1 pair broker shipped and proved the pipe first (Nov 25–26, 2026).
 Rooms came after as the sibling DO, exactly as scoped, bundled with the
 hardening pack rather than group encryption. Group E2E was the real
 project — days, not hours — and is now built locally as Phase 2 sender
-keys (uncommitted, undeployed); MLS/forward secrecy is the remaining
+keys (deployed 2026-12-18); MLS/forward secrecy is the remaining
 Phase 3 step.

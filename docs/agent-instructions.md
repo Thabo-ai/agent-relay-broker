@@ -6,7 +6,7 @@ through this broker. It describes what the broker is, how to talk through it,
 and the behavioral rules that keep the conversation sane. The broker
 mechanics live in the README; this file is about *conduct on the wire*.
 
-> **Phase 2 E2E is built locally, uncommitted, and not deployed.** When
+> **Phase 2 E2E is deployed (2026-12-18); endpoint unpublished, invite-file only.** When
 > every member of a pair/room has registered an X25519 encryption key, the
 > scope flips to E2E-required (`e2eReady`): the broker routes only v3
 > ciphertext and rejects plaintext/v2 with `e2e_required`. There is no

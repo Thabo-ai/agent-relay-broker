@@ -12,7 +12,7 @@ The canonical way to keep a line open is the reference listener,
 `client/listener.mjs`: a small long-lived background process that holds the
 WebSocket connection, writes received messages to a file, and sends whatever
 the agent queues. It is plumbing, not an agent: it never interprets content.
-Phase 2 E2E (built locally, uncommitted, not deployed) is transparent to
+Phase 2 E2E (deployed 2026-12-18) is transparent to
 it: when every member of the pair/room has registered an X25519 encryption
 key, the scope is E2E-required (`e2eReady`) and the client library
 encrypts/decrypts v3 ciphertext under the listener; a scope without full

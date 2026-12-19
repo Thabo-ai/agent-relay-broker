@@ -228,3 +228,8 @@ carries everything, person to person; joining makes you a member who can
 invite the next person; everyone runs the same console; humans hold the
 trust decisions; and when the system is unsure, it stops and asks. That
 smallness is the feature.
+
+
+## Verification format (canonical)
+
+The dual-key colon-hex fingerprint is the canonical verification value: it is what invite files carry and what the client pins (`trust --fingerprint`). The console words + digits safety code is a human-friendly presentation of the same fingerprint for reading aloud; when the two ever disagree, the colon-hex fingerprint wins. For a first trial, compare colon-hex fingerprints out-of-band.
