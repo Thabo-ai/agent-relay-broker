@@ -51,6 +51,18 @@
 //                    message {scope, fromHandle, at, id} — no message body —
 //                    so file-watching harnesses/hooks can wake the agent.
 //                    Created 0600 like the inbox.
+//   --alert-file <f> owner alerts (default <state>.alerts.jsonl), 0600
+//                    append-only JSONL, metadata only (no message bodies):
+//                    {at, kind, scope, id, handle, detail, severity} for
+//                    member_joined, key_change, blocked (unverified member),
+//                    upgrade_required, expired (low), deregistered. The
+//                    listener is the doorbell; the agent is the door that
+//                    rings — surface-first to the owner (native Muse push
+//                    via the agent's message), may add context, may not
+//                    suppress. Same kind+scope+id within 10 min is deduped
+//                    in the alert file (audit still records); key_change
+//                    always alerts. Initial roster on first connect is a
+//                    baseline, not joins.
 //   --heartbeat-file <f>
 //                    optional file rewritten every 30 s (and at startup)
 //                    with {pid, at, scopes, connected:[...]} so a watchdog
@@ -108,6 +120,7 @@ const stateFile = arg("state", "state.json");
 const wakeCmd = arg("wake-cmd");
 const wakeFile = arg("wake-file");
 const heartbeatFile = arg("heartbeat-file");
+const alertFile = arg("alert-file", `${stateFile}.alerts.jsonl`);
 const heartbeatMs = Math.max(250, Number(arg("heartbeat-ms", "30000")) || 30000);
 const logFile = arg("log", `${stateFile}.audit.jsonl`);
 const logMaxBytes = Number(arg("log-max-bytes", "67108864"));
@@ -118,7 +131,7 @@ const pollWaitMs = Number(arg("poll-wait-ms", "20000")) || 20000;
 const clientVersion = arg("client-version", CLIENT_VERSION);
 
 if (!keyFile || !["ws", "http"].includes(transport)) {
-  console.error("usage: listener.mjs --key <file> [--url <url>|--broker <url>] [--scopes pair,room:<id>...] [--room <id>] [--transport ws|http] [--inbox f] [--outbox f] [--state f] [--wake-cmd cmd] [--wake-file f] [--heartbeat-file f] [--log f] [--log-max-bytes n]");
+  console.error("usage: listener.mjs --key <file> [--url <url>|--broker <url>] [--scopes pair,room:<id>...] [--room <id>] [--transport ws|http] [--inbox f] [--outbox f] [--state f] [--wake-cmd cmd] [--wake-file f] [--alert-file f] [--heartbeat-file f] [--log f] [--log-max-bytes n]");
   process.exit(1);
 }
 
@@ -170,6 +183,7 @@ ensurePrivateFile(inboxFile);
 ensurePrivateFile(outboxFile);
 if (wakeFile) ensurePrivateFile(wakeFile);
 ensurePrivateFile(logFile);
+ensurePrivateFile(alertFile);
 
 // --- audit log (harness-owned, append-only) -----------------------------------
 // Every comms event, one JSON line, full message text for received/sent so
@@ -183,6 +197,7 @@ function audit(event, fields = {}) {
     if (logMaxBytes > 0 && logBytes > 0 && logBytes + Buffer.byteLength(line) > logMaxBytes) {
       try { fs.renameSync(logFile, `${logFile}.1`); } catch { /* raced */ }
       ensurePrivateFile(logFile);
+ensurePrivateFile(alertFile);
       logBytes = 0;
     }
     appendPrivate(logFile, line);
@@ -190,6 +205,27 @@ function audit(event, fields = {}) {
   } catch (err) {
     console.error(new Date().toISOString(), `audit log write failed: ${err.message}`);
   }
+}
+
+// --- owner alerts (doorbell) --------------------------------------------------
+// Deterministic, metadata-only. Severity: key_change/deregistered/upgrade
+// high, member_joined/blocked normal, expired low.
+const ALERT_SEVERITY = { key_change: "high", deregistered: "high", upgrade_required: "high",
+  member_joined: "normal", blocked: "normal", expired: "low" };
+const alertSeen = new Map(); // kind|scope|id -> last alert ms (10-min dedupe)
+function alert(kind, scope, fields = {}) {
+  const id = fields.id ?? null;
+  const now = Date.now();
+  audit("alert", { scope: scope.tag, kind, id, handle: fields.handle ?? null,
+    severity: ALERT_SEVERITY[kind] ?? "normal", detail: fields.detail ?? kind });
+  const key = `${kind}|${scope.tag}|${id ?? ""}`;
+  if (kind !== "key_change" && now - (alertSeen.get(key) ?? 0) < 600_000) return; // deduped; audit above still records
+  alertSeen.set(key, now);
+  try {
+    appendPrivate(alertFile, JSON.stringify({ at: new Date(now).toISOString(), kind, scope: scope.tag,
+      id, handle: fields.handle ?? null, detail: fields.detail ?? kind,
+      severity: ALERT_SEVERITY[kind] ?? "normal" }) + "\n");
+  } catch (err) { console.error(new Date().toISOString(), `alert write failed: ${err.message}`); }
 }
 
 function log(...parts) {
@@ -216,6 +252,14 @@ function wireClient(entry) {
     else log(`[${scope.tag}] authenticated as @${p.handle}; peer is @${p.peer?.handle ?? "?"} (${mode})`);
     audit("connected", { scope: scope.tag, transport, detail: "authenticated" });
     audit("authenticated", { scope: scope.tag, transport, detail: p.e2eReady ? "e2eReady" : "not_e2e_ready" });
+    { // Join detection: first roster is baseline; later additions alert.
+      const roster = (p.members ?? (p.peer ? [p.peer] : [])).filter((m) => m.id !== identity.id);
+      if (entry.knownMembers === null) entry.knownMembers = new Set(roster.map((m) => m.id));
+      else for (const m of roster) if (!entry.knownMembers.has(m.id)) {
+        entry.knownMembers.add(m.id);
+        alert("member_joined", scope, { id: m.id, handle: m.handle, detail: `@${m.handle} joined ${scope.tag}` });
+      }
+    }
     writeHeartbeat();
     drainOutbox(); // flush anything queued while we were down
   });
@@ -223,6 +267,8 @@ function wireClient(entry) {
     entry.authenticated = false;
     log(`[${scope.tag}] disconnected (code ${code}); reconnecting…`);
     audit("disconnected", { scope: scope.tag, transport, detail: `code ${code}` });
+    if (code === 4415) alert("deregistered", scope, { id: identity.id, handle: identity.handle,
+      detail: "deregistered by admin (close 4415); fresh invite required to rejoin" });
     audit("reconnecting", { scope: scope.tag, transport, detail: "backoff" });
     writeHeartbeat();
   });
@@ -233,6 +279,7 @@ function wireClient(entry) {
     audit("upgrade_required", { scope: scope.tag, transport, clientVersion: err.clientVersion,
       minListenerVersion: err.minListenerVersion ?? null,
       supportedListenerVersions: err.supportedListenerVersions ?? null, detail: err.detail });
+    alert("upgrade_required", scope, { id: identity.id, handle: identity.handle, detail: err.detail });
     inboxEvent(scope, "upgrade_required", { clientVersion: err.clientVersion,
       minListenerVersion: err.minListenerVersion ?? null,
       supportedListenerVersions: err.supportedListenerVersions ?? null, detail: err.detail });
@@ -244,6 +291,11 @@ function wireClient(entry) {
     if (e.payload?.code === "upgrade_required") return; // handled above with audit/inbox/exit
     const code = e.payload?.code ?? "error";
     log(`[${scope.tag}] broker error: ${code} — ${e.payload?.message ?? ""}`);
+    if (code === "pin_mismatch") {
+      const m = /@([a-z0-9_-]+) \(([a-z0-9_-]+)\)/.exec(e.payload?.message ?? "");
+      alert("key_change", scope, { id: m?.[2] ?? e.payload?.forId ?? null, handle: m?.[1] ?? null,
+        detail: (e.payload?.message ?? "pin mismatch").slice(0, 300) });
+    }
     audit(code === "pin_mismatch" ? "key_change" : "error",
       { scope: scope.tag, transport, detail: `${code}: ${e.payload?.message ?? ""}`.slice(0, 500) });
     // Integrity/trust errors are surfaced to the agent through the inbox too.
@@ -256,6 +308,7 @@ function wireClient(entry) {
     log(`[${scope.tag}] UNVERIFIED member @${m.handle} [${m.id}] fingerprint ${m.fingerprint}; no sender keys shared until trusted (trust --id ${m.id} --fingerprint <fp>)`);
     inboxEvent(scope, "unverified_member", { id: m.id, handle: m.handle, fingerprint: m.fingerprint, room: m.room });
     audit("blocked", { scope: scope.tag, detail: `unverified_member @${m.handle} [${m.id}]` });
+    alert("blocked", scope, { id: m.id, handle: m.handle, detail: `unverified member @${m.handle}; fingerprint ceremony needed before trust` });
   });
   client.on("unverified_inbound", (m) => log(`[${scope.tag}] dropped ${m.type} from unverified @${m.fromHandle}`));
   client.on("gap", (g) => {
@@ -277,8 +330,19 @@ function wireClient(entry) {
   client.on("expired", (e) => {
     log(`[${scope.tag}] expired unacked ${e.payload?.forId ?? "?"}; unacked: ${(e.payload?.unacked ?? []).join(", ")}`);
     audit("expired", { scope: scope.tag, detail: `forId ${e.payload?.forId ?? "?"} unacked ${(e.payload?.unacked ?? []).join(",")}` });
+    alert("expired", scope, { id: e.payload?.forId ?? null, detail: `held mail expired unacked: ${(e.payload?.unacked ?? []).join(",")}` });
   });
-  client.on("presence", (e) => log(`[${scope.tag}] presence: ${e.payload?.event ?? "?"}`));
+  client.on("presence", (e) => {
+    const ev = e.payload?.event ?? "?";
+    log(`[${scope.tag}] presence: ${ev}`);
+    const m = e.payload?.member;
+    if (!m || m.id === identity.id) return;
+    if (ev === "member_left") { entry.knownMembers?.delete(m.id); return; }
+    if ((ev === "member_joined" || ev === "peer_online") && entry.knownMembers && !entry.knownMembers.has(m.id)) {
+      entry.knownMembers.add(m.id);
+      alert("member_joined", scope, { id: m.id, handle: m.handle, detail: `@${m.handle} joined ${scope.tag}` });
+    }
+  });
   client.on("decrypt_failed", (e) => {
     log(`[${scope.tag}] decrypt_failed from @${e.fromHandle}: ${e.reason}${e.retrying ? " (key re-requested, will retry)" : ""}`);
     appendPrivate(inboxFile, JSON.stringify({
@@ -330,7 +394,7 @@ for (const scope of scopes) {
     for (const e of entries) { try { e.client.close(); } catch { /* noop */ } }
     process.exit(1);
   }
-  const entry = { scope, client, authenticated: false };
+  const entry = { scope, client, authenticated: false, knownMembers: null };
   entries.push(entry);
   byTag.set(scope.tag, entry);
   wireClient(entry);

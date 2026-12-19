@@ -63,7 +63,7 @@ is an accepted residual.
 | `client/client.mjs` | `RelayClient` (pair + room, sign/verify/dedupe, transparent E2E, sender-key state), `generateIdentity`, `buildSignedEnvelope`, `pair*`/`room*` API helpers (Node, uses `ws`) | Changing client contract |
 | `client/e2e.mjs` | E2E primitives: HPKE base mode from Node primitives, sender-key ratchet, padding, dual-key fingerprint. Broker never imports it | Changing crypto (validate RFC vectors; no novel crypto) |
 | `client/cli.mjs` | `genkey` / `pair-*` / `room-*` / `connect` CLI | CLI UX |
-| `client/listener.mjs` | Always-on listener: holds all scopes open in one process (`--scopes pair,room:<id>...`, legacy `--room`), ws or http transport, inbox/outbox/wake-file/heartbeat/audit-log files, dedupe (see `docs/always-on-listener.md`) | Listener behavior |
+| `client/listener.mjs` | Always-on listener: holds all scopes open in one process (`--scopes pair,room:<id>...`, legacy `--room`), ws or http transport, inbox/outbox/wake-file/alert-file/heartbeat/audit-log files, dedupe (see `docs/always-on-listener.md`) | Listener behavior |
 | `test/protocol-smoke.mjs` | Pair protocol smoke test with a static allowlist (spawns `wrangler dev`) | Adding/changing pair relay behavior |
 | `test/pairing-smoke.mjs` | Pairing smoke test: empty allowlist, `/pair/*` flow, expiry, reset, opaque root | Changing pairing or root opacity |
 | `test/rooms-smoke.mjs` | Rooms + hardening smoke test: 3 agents, fan-out, acks, offline hold, bad signature, replay, rate limit, expiry alarm, bootstrap lock | Changing rooms or hardening |
@@ -138,7 +138,7 @@ is an accepted residual.
 | `node client/cli.mjs room-rotate --broker <url> --key <f> --room <id>` | Rotate room sender key to a fresh epoch and distribute |
 | `node client/cli.mjs connect --config <json>` or `--key <f> --url <ws>` or `--broker <url> --room <id> --key <f>` [`--pins <f>`, `--allow-plaintext` dev only] | Runs a connector; type `@handle text` (pair) or `#roomId text` (room) |
 | `node client/cli.mjs poll --broker <https-url> --key <f> [--room <id>] [--message <text>] [--pair-id <id>]` | Same connector over HTTPS long-polling (proxy-safe); `--message` one-shot send + wait for ack |
-| `node client/listener.mjs --key <f> --url <url> [--scopes pair,room:<id>...] [--room <id>] [--transport ws\|http] --inbox <f> --outbox <f> --state <f> [--wake-file <f>] [--heartbeat-file <f>] [--log <f>]` | Always-on listener: keeps every scope open in one process; messages surface via the inbox file (scope-tagged), sends via the outbox file (`@handle` pair, `#roomId` room) |
+| `node client/listener.mjs --key <f> --url <url> [--scopes pair,room:<id>...] [--room <id>] [--transport ws\|http] --inbox <f> --outbox <f> --state <f> [--wake-file <f>] [--alert-file <f>] [--heartbeat-file <f>] [--log <f>]` | Always-on listener: keeps every scope open in one process; messages surface via the inbox file (scope-tagged), sends via the outbox file (`@handle` pair, `#roomId` room) |
 
 ## Playbooks
 

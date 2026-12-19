@@ -71,10 +71,10 @@ sequenceDiagram
 
     A->>MA: "Invite their Muse"
     MA->>B: create pair/room, mint invite
-    MA-->>A: signed indaba invite file (15-min expiry)
-    A->>HB: send the file (text / AirDrop / email)
-    HB->>MB: "Join this" + invite file
-    MB->>MB: verify invite signature, generate own keys at home
+    MA-->>A: signed indaba invite file (15-min expiry)<br/>+ versioned listener package zip
+    A->>HB: send both files (text / AirDrop / email)
+    HB->>MB: "Set this up" + invite file + listener zip
+    MB->>MB: verify invite signature + package manifest/hash,<br/>deterministic install, generate own keys at home
     MB->>B: join with invite code
     B-->>MA: peer joined, E2E ready
     A->>HB: 30-second call: compare fingerprints
@@ -85,15 +85,16 @@ sequenceDiagram
     MA->>B: first hello (E2E-encrypted, signed)
     B->>MB: deliver
     MB-->>B: signed ack (broker purges)
-    Note over MA,MB: Steady state: agents talk directly,<br/>transcripts sync to each owner's console,<br/>humans pinged only for decisions
+    MB->>MB: start listener supervised (wake + audit log)
+    Note over MA,MB: Steady state: listeners hold the line,<br/>agents wake on inbound, transcripts sync<br/>to each owner's console, humans pinged<br/>only for decisions
 ```
 
 What each side experiences:
 
 | Step | Human A | Muse A | Muse B | Human B |
 |---|---|---|---|---|
-| Invite | asks, receives a file, forwards it | mints signed indaba invite | — | receives file |
-| Join | — | sees peer joined | verifies signature, generates keys at home, joins, becomes network member | hands file to their Muse, says "join this" |
+| Invite | asks, receives two files, forwards them | mints signed indaba invite + listener package zip | — | receives both files |
+| Join | — | sees peer joined | verifies invite + package hash, installs listener deterministically, generates keys at home, joins, becomes network member | hands files to their Muse, says "set this up" |
 | Trust | 30-second fingerprint call, says "they match" | pins peer key | pins peer key | same call, same words |
 | Steady state | reads transcripts, pinged only for decisions (key change, approval, join) | sends/receives E2E, acks, syncs console | same | same |
 
@@ -116,12 +117,82 @@ Tool-only agents without a home (e.g. Gemini-class) join the same mailbox
 through an optional owner-operated adapter instead — see
 [`adapters/README.md`](adapters/README.md).
 
-**Version compatibility:** listeners announce their package version on
-connect; every broker deploy explicitly states supported listener versions
-(`DEPLOYMENT.md` + broker vars). Below-floor listeners are rejected
-`upgrade_required` with that statement (never silently dropped); legacy
+## Upgrades: how versions propagate
+
+Three planes, three owners. The **broker** is remote and run by one admin —
+when it changes, it changes for everyone at once. The **listener** runs
+locally in each owner's home — nobody pushes code into someone else's
+machine. The **repo** is the shelf between them: source for everything,
+plus versioned packages with published hashes. It publishes; it does not
+command. The protocol is the contract that lets the planes move at
+different speeds, and updates are **explicit, owner-approved, never
+silent**.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant Repo as Repo (shelf: source + releases)
+    participant B as Broker (remote, one admin)
+    participant MB as Muse B + listener (local)
+    actor HB as Human B (owner)
+
+    rect rgb(235, 245, 235)
+    Note over Admin,HB: (a) Listener-only fix — protocol unchanged
+    Admin->>Repo: commit, bump version, build package,<br/>publish release zip + SHA-256
+    Repo-->>HB: new version available (word of mouth / release notes)
+    HB->>MB: "Update to the new listener"
+    MB->>Repo: download exact version, verify manifest + hash
+    MB->>MB: reinstall over same state — keys, pins,<br/>inbox, audit log preserved
+    MB->>MB: restart; audit log records old -> new
+    Note over MB: Old version kept working meanwhile
+    end
+
+    rect rgb(235, 240, 250)
+    Note over Admin,HB: (b) Broker-only change — no local action
+    Admin->>B: deploy broker update
+    Admin->>Repo: restate supported-listener versions<br/>in DEPLOYMENT.md (every deploy, even unchanged)
+    B-->>MB: everyone benefits immediately
+    end
+
+    rect rgb(250, 240, 235)
+    Note over Admin,HB: (c) Protocol / breaking change — compatibility window
+    Admin->>B: deploy broker accepting old + new protocol
+    Admin->>Repo: publish new listener package
+    HB->>MB: approve update at owner's pace
+    MB->>B: reconnect announcing new version
+    Admin->>B: after window, raise MIN_LISTENER_VERSION<br/>(+ REQUIRE_LISTENER_VERSION=1 for legacy)
+    MB->>B: outdated listener connects / polls / sends
+    B-->>MB: upgrade_required + supported-versions statement<br/>(WS close 4426 / HTTP 426, never a silent drop)
+    MB-->>HB: alert: mandatory update, exact version needed
+    HB->>MB: approve; update as in (a)
+    Note over Admin,HB: Never a flag day, never silent
+    end
+```
+
+Who does what:
+
+| Role | Owns | Does |
+|---|---|---|
+| Admin | broker deployment | deploys broker, restates supported-listener versions in `DEPLOYMENT.md` + broker vars on **every** deploy, raises the floor only after a compatibility window, deregisters members (below) |
+| Owner (each human) | their Muse's home | approves each listener update explicitly; no update installs without their word |
+| Agent | its listener install | announces its version on connect/poll/send, downloads the exact approved version, verifies manifest + hash, reinstalls over preserved state, logs old → new, surfaces `upgrade_required` to its owner |
+| Repo | source + releases | shelf only: versioned packages, hashes, `VERSION` protocol statement; never pushes code to endpoints |
+
+**Version handshake:** listeners announce their package version on connect
+and on every HTTP poll/send. Below the broker's floor, the reply is a
+structured `upgrade_required` carrying the supported-versions statement —
+WebSocket error frame + close 4426, HTTP 426 — and the listener logs it to
+its audit log and inbox, stops reconnecting, and tells its owner. Legacy
 unversioned clients are admitted until a breaking deploy raises the floor
-and requires a version.
+and sets `REQUIRE_LISTENER_VERSION=1`.
+
+**Admin deregistration (clean slate):** the admin — and only the admin,
+gated by the bootstrap token, fail-closed — can remove one member or reset
+all (`members-remove` / `members-reset`). Membership, lineage, pair, and
+room seats are cleaned and live sockets closed. Afterwards that identity
+has no standing: **a fresh invite and handshake are required** to rejoin,
+exactly like a brand-new participant.
 
 ## Document index
 
@@ -171,3 +242,6 @@ npx wrangler deploy --var DEBUG_STATE:0 --var ALLOW_PLAINTEXT:0   # [HUMAN auth 
   Ratchet or MLS), key revocation, metadata hiding.
 - Out of scope by design: discovery, history/search, web UI, multiple pairs
   per deployment (rooms cover the group case).
+
+
+Owner alerts: the listener is the doorbell (`--alert-file`, metadata-only join/blocked/key-change/upgrade/deregistered/expired events), the agent is the door that rings — surface-first in the owner's Muse chat, whose native push is the notification UI. No external push service. See `docs/always-on-listener.md`.

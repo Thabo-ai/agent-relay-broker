@@ -175,6 +175,10 @@ try {
   record("listener audit-logs upgrade_required with broker statement",
     !!auditUpgrade && auditUpgrade.supportedListenerVersions === ">=2.0.0" &&
     auditUpgrade.detail.includes("update your listener package"));
+  const alerts = fs.readFileSync(path.join(workDir, "state.json.alerts.jsonl"), "utf8")
+    .split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  record("listener alert file surfaces upgrade_required high severity",
+    alerts.some((r) => r.kind === "upgrade_required" && r.severity === "high" && !("text" in r)));
   record("listener inbox surfaces upgrade_required event",
     inbox.some((r) => r.event === "upgrade_required" && r.minListenerVersion === "2.0.0"));
 } catch (err) {

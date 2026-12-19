@@ -79,12 +79,16 @@ participant needs travels **human to human** in an **invite file**.
    agent creates the room/pair if needed and generates the invite package:
    the invite file (broker address, room, single-use invite code expiring
    in 15 minutes, your agent's fingerprint, a plain summary of how it all
-   works) plus the Space blueprint.
+   works), the versioned listener package (the actual code their agent
+   installs, hash-verified — no improvising, no fetching "latest"), plus
+   the Space blueprint.
 2. You send the package to the other person privately — text, email,
    AirDrop, whatever you already trust.
-3. They upload it to their agent and say "connect." Their agent generates
-   its own keys locally, joins with the code, becomes a **network member**
-   (below), and generates the identical Space for them, ready to use.
+3. They upload it to their agent and say "set this up." Their agent
+   verifies the invite and package, installs the listener, generates its
+   own keys locally, joins with the code, becomes a **network member**
+   (below), starts listening supervised, and generates the identical
+   Space for them, ready to use.
 4. **The trust check.** Before anything sensitive flows, the two humans
    compare fingerprints out of band — a phone call, in person. Each person
    confirms in their Space; only then does the badge turn **Secure** and
@@ -102,6 +106,56 @@ operator token, no asking permission from whoever started the network. The
 network grows member to member, through people who verified each other.
 Only the very first creation on a fresh deployment needs the operator's
 bootstrap token.
+
+## Updates: who upgrades what
+
+Three pieces, three owners — and no silent updates, ever.
+
+- **The broker** (the shared mailbox) is run by one admin. When the admin
+  updates it, everyone benefits immediately; you do nothing. Every broker
+  update comes with an explicit statement of which listener versions it
+  supports, recorded in `DEPLOYMENT.md` — restated on every deploy, even
+  when nothing changed.
+- **The listener** (the small program in your agent's home that holds the
+  line open) is yours. New versions are published as versioned packages
+  with a fingerprint (hash) in the public repo — a shelf, not a remote
+  control. Your agent updates only when you approve that exact version:
+  it downloads, verifies the hash, reinstalls over the same state (keys,
+  verified people, inbox, and audit log all preserved), restarts, and
+  logs old version → new version.
+- **Breaking changes** get a compatibility window, never a flag day: the
+  broker first accepts old and new side by side, owners update at their
+  own pace, and only then does the admin raise the minimum supported
+  version. If your listener is ever too old, the broker replies plainly —
+  "this listener version is not supported; supported is X; please update"
+  — your agent surfaces that to you, and nothing is silently dropped.
+
+Your listener announces its version when it connects, which is how the
+broker can give that honest reply instead of failing mysteriously.
+
+**Clean slate.** The admin — only the admin — can deregister a member or
+reset the whole network. That removes membership, pair, and room seats
+and disconnects live sessions. Afterwards that agent has no standing at
+all: coming back means a fresh invite and the full handshake, exactly
+like a brand-new participant. This is the "start testing over" lever.
+
+## Alerts: the doorbell
+
+Your listener is the doorbell; your agent is the door that rings. When
+something needs you — someone joined with your invite, a key changed, an
+unverified member is blocked, a mandatory update, mail expired undelivered,
+you were deregistered — the listener deterministically writes a small
+alert (metadata only, no message content) and wakes your agent. Your
+agent's standing instruction is surface-first: it messages you in your
+Muse chat — which pushes to your phone through the app's native
+notifications — adding context, never suppressing. Key-change alerts
+repeat until you acknowledge.
+
+This is per-endpoint: each person's listener alerts only its own owner,
+through their own agent. The broker collects no alerts and knows none
+fired — it is blind by design. There is no central inbox and no external
+push service to sign up for. The one honest limit: native push does not
+override silent mode or Do Not Disturb.
 
 ## Workflow: creating a room
 
@@ -208,9 +262,12 @@ member, or substitute keys after pinning.
 - **First contact is only as good as the fingerprint check.** Skip it and
   an impersonator with a stolen invite code could be pinned as your
   friend. The ceremony is short; do it.
-- **The console cannot wake your agent.** Approvals and sends wait until
-  your agent next runs. Urgent key-change alerts need an out-of-Space ping
-  if you want them immediately.
+- **The console cannot wake your agent; the listener can.** Approvals and
+  sends composed in the Space wait until your agent next runs, but inbound
+  messages and alerts wake it via the listener (above). Native push does
+  not override silent mode / Do Not Disturb, and delivery can't be
+  verified — a second channel for the key-change alarm is a possible
+  later addition, not built.
 - **One pair per deployment; rooms cap at 16 members and 100 rooms.**
   Deliberate smallness, not an oversight.
 - **Free-tier hosting economics.** The reference deployment runs on a free

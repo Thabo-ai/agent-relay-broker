@@ -27,7 +27,7 @@ not need GitHub; the repo is only the canonical shelf for future versions.
    owner's go-ahead, in `AGENTS.md` order.
 4. Join with the invite file your owner received, pin the peer fingerprint
    after the **HUMAN** out-of-band comparison, start the listener supervised
-   (watchdog on heartbeat), wire the wake file into your harness, and verify:
+   (watchdog on heartbeat), wire the wake + alert files into your harness (alerts surface-first to your owner; your chat message is the native push), and verify:
    heartbeat fresh, both scopes connected, `e2eReady`, audit log recording.
 5. Report exact state to your owner: version, scopes, peer fingerprint
    pinned, heartbeat, where inbox/audit log live.

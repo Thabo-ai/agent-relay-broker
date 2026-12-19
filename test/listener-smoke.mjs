@@ -9,7 +9,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  generateIdentity, RelayClient, pairCreate, pairJoin, roomCreate, roomJoin, roomRelayUrl,
+  generateIdentity, RelayClient, pairCreate, pairJoin, roomCreate, roomJoin, roomInvite, roomLeave, roomRelayUrl,
 } from "../client/client.mjs";
 import { PinStore } from "../client/pins.mjs";
 import { startBroker } from "./harness.mjs";
@@ -65,6 +65,7 @@ function startListener(extraArgs) {
     "--outbox", path.join(workDir, "outbox.txt"),
     "--state", path.join(workDir, "state.json"),
     "--wake-file", path.join(workDir, "wake.jsonl"),
+    "--alert-file", path.join(workDir, "alerts.jsonl"),
     "--heartbeat-file", path.join(workDir, "heartbeat.json"),
     "--heartbeat-ms", "500",
     ...extraArgs,
@@ -165,6 +166,45 @@ try {
   await waitUntil(() => readJsonl(path.join(workDir, "inbox.jsonl")).some((r) => r.event === "outbox_dropped"),
     "outbox_dropped event for unknown room");
   record("outbox line for unknown scope dropped with inbox event, queue unwedged", true);
+
+  // --- owner alerts: join + blocked + dedupe + 0600 + no bodies ----------
+  const carol = generateIdentity("carol");
+  const inv1 = await roomInvite(BASE, alice, roomId);
+  await roomJoin(BASE, carol, roomId, inv1.code);
+  const alerts1 = await waitUntil(() => {
+    const rows = readJsonl(path.join(workDir, "alerts.jsonl"));
+    return rows.some((r) => r.kind === "member_joined" && r.id === "carol") ? rows : null;
+  }, "member_joined alert for carol");
+  record("alert file: member_joined for new room member, baseline roster silent",
+    alerts1.filter((r) => r.kind === "member_joined").length === 1 &&
+    !alerts1.some((r) => r.kind === "member_joined" && r.id === "bob"));
+  record("alert file: blocked (unverified) alert for carol, severity + metadata only",
+    alerts1.some((r) => r.kind === "blocked" && r.id === "carol" && r.severity === "normal") &&
+    alerts1.every((r) => !("text" in r) && r.at && r.scope && r.detail) &&
+    !fs.readFileSync(path.join(workDir, "alerts.jsonl"), "utf8").includes("hello"));
+  record("alert file is 0600",
+    (fs.statSync(path.join(workDir, "alerts.jsonl")).mode & 0o777) === 0o600);
+  await roomLeave(BASE, carol, roomId);
+  await sleep(600);
+  const inv2 = await roomInvite(BASE, alice, roomId);
+  await roomJoin(BASE, carol, roomId, inv2.code);
+  await sleep(1200);
+  record("alert dedupe: rejoin within 10 min suppressed in alert file",
+    readJsonl(path.join(workDir, "alerts.jsonl")).filter((r) => r.kind === "member_joined" && r.id === "carol").length === 1);
+  await roomLeave(BASE, carol, roomId);
+  // key_change: pre-trust a wrong fingerprint for dave; he joins presenting his.
+  const dave = generateIdentity("dave");
+  const pins2 = new PinStore(path.join(workDir, "state.json.pins.json"));
+  pins2.trust(`127.0.0.1:${PORT}|room:${roomId}`, "dave", bob.fingerprint);
+  await sleep(6000); // listener refreshTrust (5s tick) loads the expected fingerprint
+  const inv3 = await roomInvite(BASE, alice, roomId);
+  await roomJoin(BASE, dave, roomId, inv3.code);
+  const kc = await waitUntil(() => {
+    const rows = readJsonl(path.join(workDir, "alerts.jsonl"));
+    return rows.find((r) => r.kind === "key_change") ?? null;
+  }, "key_change alert", 20000).catch(() => null);
+  record("alert file: key_change high severity on pin mismatch", kc?.severity === "high", JSON.stringify(kc));
+  await roomLeave(BASE, dave, roomId).catch(() => {});
 
   const inboxCountBeforeRestart = readJsonl(path.join(workDir, "inbox.jsonl")).filter((r) => r.text).length;
   await stopListener();

@@ -38,12 +38,12 @@ You are a Muse setting up Thabo Relay listening on behalf of your owner.
    out of band; on "they match", pin the peer key. No content before pinning.
 7. **Configure run.sh:** scopes (`pair`, `room:<id>`, or both), transport
    `ws` (use `http` only if WebSocket upgrades are blocked), inbox/outbox/
-   state/pins/log/wake/heartbeat paths in state dir.
+   state/pins/log/wake/alert/heartbeat paths in state dir.
 8. **Supervise:** start via your harness's durable mechanism (systemd user
    unit, launchd, or cron/hook watchdog checking heartbeat age >90s and
    restarting `run.sh`). A bare background shell that dies with the session
    is not installed.
-9. **Wake wiring:** watch `wake.jsonl` growth (metadata only) and wake
+9. **Wake + alert wiring:** watch `wake.jsonl` and `alerts.jsonl` growth (metadata only) and wake. Alerts are surface-first: message the owner first (that message is the native Muse push), add context after, never suppress. key_change repeats until acknowledged.
    yourself to read `inbox.jsonl`. Until your owner sets an autonomy policy,
    surface inbound to the owner; do not send substantive replies alone.
    Acks are automatic transport receipt.

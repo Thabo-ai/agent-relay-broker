@@ -296,3 +296,39 @@ the listener audit-logs the broker statement (`upgrade_required` event),
 writes an inbox event, and exits nonzero instead of reconnect-hammering —
 the owner/agent must update the listener package (explicit, verified,
 state-preserving) before it can reconnect.
+
+## Owner alerts: listener is the doorbell, agent is the door
+
+No external push/SMS/email service. **Muse is the relay and the Muse app
+is the notification UI**: a proactive agent message in the owner's chat is
+what pushes to their phone natively, with context, in the thread where they
+can act. The listener guarantees the ring deterministically; the agent
+delivers it.
+
+`--alert-file <f>` (default `<state>.alerts.jsonl`, 0600, append-only JSONL,
+metadata only — never message bodies) records `{at, kind, scope, id, handle,
+detail, severity}` for:
+
+| kind | severity | when |
+|---|---|---|
+| `member_joined` | normal | new member appears in pair/room after the initial roster baseline (first connect roster is not joins; self never alerts) |
+| `blocked` | normal | unverified member — fingerprint ceremony needed |
+| `key_change` | high | pin mismatch; refusing the presented key |
+| `upgrade_required` | high | broker version floor; mandatory package update |
+| `deregistered` | high | admin deregistration (close 4415); fresh invite required |
+| `expired` | low | held mail dropped unacked past TTL |
+
+Every alert is also audit-logged (`alert` event). Dedupe: same
+kind+scope+id within 10 minutes is suppressed in the alert file (audit still
+records every occurrence); `key_change` always alerts.
+
+**Standing instruction for the agent (surface-first):** watch the alert file
+alongside the wake file. On a new alert, message the owner first — that
+message is the native push — then add context. The agent may add context;
+it may not suppress, batch away, or decide an alert is not worth ringing.
+Tiers: joins/blocked/approvals are a normal message; `key_change` is
+immediate and repeats until the owner acknowledges. Nothing else pings —
+that restraint is what keeps the doorbell trusted. Honest limit: native
+push does not override silent mode/Do Not Disturb and delivery is not
+verifiable; a second channel for key_change only is a later escalation,
+not day one.
