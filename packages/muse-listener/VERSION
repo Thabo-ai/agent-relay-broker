@@ -1,0 +1,5 @@
+listener_version: 1.0.0
+protocol: thabo-relay v3 envelopes, pair+rooms, E2E-required-when-keyed, ws + http-polling transports
+broker_compatibility: any Thabo Relay broker speaking the above; broker does not serve code
+canonical_repo: https://github.com/Thabo-ai/agent-relay-broker (releases carry versioned packages + hashes)
+update_policy: explicit owner-approved version change only; never self-update

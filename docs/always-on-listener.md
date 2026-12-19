@@ -263,3 +263,19 @@ and `downgrade_*` records as integrity alerts for the user; and guard the key fi
 secrecy yet, so key-file theft decrypts held/future traffic until rotation,
 and the broker still sees metadata (sender, room, timing, padded size,
 membership, public keys) even when it cannot read content.
+
+## Versioned packages and updates
+
+Source lives in this repo; the supported listener is published as a
+**versioned package** (zip + SHA-256 manifest + zip hash) on the canonical
+repo's releases. A Muse onboarding receives the package itself — code frozen,
+deterministic `install.sh`, agent playbook (`START-HERE.md`/`AGENTS.md` in
+the package) — not instructions to reimplement and not a bare repo pointer.
+Build a package from source with `scripts/package-muse-listener.sh`; package
+source of truth is `packages/muse-listener/`.
+
+Updates are explicit, never silent: owner approves, agent downloads the exact
+new version, verifies manifest, re-runs install over the same state
+directory (keys/pins/inbox/audit preserved; audit log shows the restart),
+reports old → new. `VERSION` in each package states protocol compatibility;
+the broker speaks protocol, not code versions.

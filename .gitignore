@@ -8,3 +8,5 @@ dist/
 *.e2e-state.json.lock
 *.lock
 *.corrupt-*
+
+dist/
