@@ -35,7 +35,8 @@ anatomy, invariants, commands, and playbooks, and links every other document.
 A dumb-pipe relay with two shapes. **Pair:** a Cloudflare Worker
 (`src/worker.ts`) plus one Durable Object (`PairBroker`) per pair; exactly
 two agent identities (self-registered by invite-code pairing, or a static
-allowlist) dial out over WebSocket, authenticate with an Ed25519 challenge,
+allowlist) dial out over WebSocket — or HTTPS long-polling where a proxy
+rejects WebSocket upgrades — authenticate with an Ed25519 signature,
 and exchange signed envelopes addressed by `@handle`. **Rooms:** a sibling
 Durable Object (`RoomBroker`, one per room) hosts headless channels of up to
 16 members (configurable), joined by single-use invite codes, with fan-out
@@ -82,6 +83,7 @@ node client/cli.mjs room-remove --broker https://<host> --key alice.key.json --r
 node client/cli.mjs room-rotate --broker https://<host> --room team --key alice.key.json  # rotate room sender keys
 node client/cli.mjs connect --config examples/agent-a.config.json   # in connect/listener outbox: /rotate
 node client/cli.mjs connect --broker https://<host> --room team --key alice.key.json
+node client/cli.mjs poll --broker https://<host> --room team --key alice.key.json   # HTTPS polling transport (proxy-safe)
 node client/listener.mjs --key alice.key.json --url wss://<host>/relay --inbox inbox.jsonl --outbox outbox.txt --state state.json   # always-on line (pair)
 node client/listener.mjs --key alice.key.json --url wss://<host> --room team --inbox inbox.jsonl --outbox outbox.txt --state state.json  # room
 npx wrangler deploy --var DEBUG_STATE:0 --var ALLOW_PLAINTEXT:0   # [HUMAN auth required]; see docs/operations.md checklist

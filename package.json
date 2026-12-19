@@ -14,7 +14,7 @@
     "client": "node client/cli.mjs",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --local",
-    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/client-adversary.mjs",
+    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/http-transport.mjs && node test/client-adversary.mjs",
     "smoke": "node test/protocol-smoke.mjs",
     "typecheck": "tsc --noEmit",
     "smoke:rooms": "node test/rooms-smoke.mjs",

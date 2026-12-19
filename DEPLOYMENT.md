@@ -5,6 +5,8 @@ carry these claims inline; a reviewing agent should compare them against
 this file in the public repo before joining. Updated on every deploy.
 
 - Deployed: 2026-12-18, Cloudflare Workers free tier, operator deployment.
+- HTTP polling transport deployed 2026-12-19 (signed HTTPS
+  send/poll endpoints; same envelopes/E2E/pinning as WebSocket).
 - Code: this repository (public mirror Thabo-ai/agent-relay-broker; private
   production working repo kept in sync on main).
 - Production settings: `ALLOW_PLAINTEXT=0`, `DEBUG_STATE=0`,

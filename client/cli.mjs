@@ -13,6 +13,7 @@
 //   node client/cli.mjs trust --broker <url> --key <file> [--room <id>] --id <memberId> --fingerprint <fp> [--pins <file>]
 //   node client/cli.mjs pins --broker <url> --key <file> [--room <id>] [--pins <file>]
 //   node client/cli.mjs connect --key <file> --url ws://127.0.0.1:8787/relay [--allow-plaintext]
+//   node client/cli.mjs poll --broker <https-url> --key <file> [--room <id>] [--message <text>]  (HTTPS long-poll transport)
 //   node client/cli.mjs connect --key <file> --broker http://127.0.0.1:8787 --room <id>
 // In connect mode, type "@bob hello" (pair) or "#roomId hello" (room);
 // "/rotate" rotates the room sender key, "/quit" exits. `trust` records a
@@ -220,7 +221,7 @@ if (cmd === "genkey") {
     console.error(`error: ${err.message}`);
     process.exit(1);
   }
-} else if (cmd === "connect") {
+} else if (cmd === "connect" || cmd === "poll") {
   const configFile = arg("config");
   let keyFile = arg("key");
   let url = arg("url");
@@ -236,12 +237,15 @@ if (cmd === "genkey") {
   }
   if (room) url = roomRelayUrl(broker ?? url ?? "ws://127.0.0.1:8787/relay", room);
   url = url ?? "ws://127.0.0.1:8787/relay";
-  if (!keyFile) { console.error("usage: connect --key <file> [--url ws://127.0.0.1:8787/relay] [--broker <url> --room <id>]  OR  connect --config <connector-config.json>"); process.exit(1); }
+  if (!keyFile) { console.error("usage: connect|poll --key <file> [--url ws://127.0.0.1:8787/relay] [--broker <url> --room <id>] [--message <text>]  OR  connect --config <connector-config.json>"); process.exit(1); }
+  // `poll` = connect over HTTPS long-polling (for proxies that reject WebSocket upgrades).
+  const transport = cmd === "poll" || arg("transport") === "http" ? "http" : "ws";
   const identity = JSON.parse(fs.readFileSync(keyFile, "utf8"));
   const client = new RelayClient({
     url, identity, roomId: room ?? undefined, autoReconnect: true,
     e2eStateFile: `${keyFile}.e2e-state.json`, pinStoreFile: arg("pins", `${keyFile}.pins.json`),
     allowPlaintext: process.argv.includes("--allow-plaintext"), // DEV ONLY
+    transport, pairId: arg("pair-id", "default-pair"),
   });
   setInterval(() => client.refreshTrust(), 5000).unref();
   client.on("authenticated", (p) => {
@@ -261,6 +265,21 @@ if (cmd === "genkey") {
   client.on("presence", (e) => console.log(`(presence: ${e.payload?.event ?? "?"} ${e.payload?.member ? "@" + e.payload.member.handle : e.payload?.handle ? "@" + e.payload.handle : ""})`));
   client.on("error", (e) => console.log(`(error: ${e.payload?.code ?? "error"} — ${e.payload?.message ?? ""})`));
   client.on("close", ({ code }) => console.log(`(disconnected, code ${code}; reconnecting…)`));
+  const oneShot = arg("message");
+  if (oneShot) {
+    // Send one message, wait for ack (or timeout), print inbound, exit.
+    const waitMs = Number(arg("wait-ms", "30000")) || 30000;
+    client.on("authenticated", () => {
+      try {
+        if (client.roomId) client.sendToRoom(oneShot);
+        else client.sendLine(oneShot.startsWith("@") ? oneShot : `@${client.peer?.handle ?? "peer"} ${oneShot}`);
+        console.log("(sent; waiting for ack/reply)");
+      } catch (err) { console.error(`error: ${err.message}`); process.exit(1); }
+    });
+    client.on("ack", () => { console.log("(acked)"); setTimeout(() => process.exit(0), 500); });
+    setTimeout(() => { console.log("(no ack within wait window; message held by broker until TTL)"); process.exit(2); }, waitMs);
+    client.connect();
+  } else {
   client.connect();
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "> " });
   rl.prompt();
@@ -279,7 +298,8 @@ if (cmd === "genkey") {
     } catch (err) { console.log(`(${err.message})`); }
     rl.prompt();
   });
+  }
 } else {
-  console.error("commands: genkey | pair-status | pair-create | pair-join | pair-reset | room-create | room-join | room-invite | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect");
+  console.error("commands: genkey | pair-status | pair-create | pair-join | pair-reset | room-create | room-join | room-invite | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect | poll");
   process.exit(1);
 }

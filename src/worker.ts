@@ -125,6 +125,8 @@ const ROOM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const RESERVED_IDS = new Set(["broker", "unknown"]);
 const SKEW_MS = 60_000;
 const MAX_HTTP_BODY = 4096;
+/** Send-endpoint bodies carry one signed envelope (<= MAX_MESSAGE_BYTES, default 256 KiB) plus wrapper fields. */
+const MAX_SEND_BODY = 278_528;
 /** Envelope ids and replyTo: a restricted charset keeps signed fields unambiguous. */
 const ENV_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /** Envelope timestamps are strict UTC ISO-8601 with milliseconds (Date#toISOString). */
@@ -454,9 +456,9 @@ async function verifyEnckeyRegistration(body: Record<string, unknown>, who: Iden
   return true;
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, unknown> | Response> {
+async function readJsonBody(request: Request, cap = MAX_HTTP_BODY): Promise<Record<string, unknown> | Response> {
   const text = await request.text();
-  if (text.length > MAX_HTTP_BODY) return jsonError(413, "too_large", "request body too large");
+  if (text.length > cap) return jsonError(413, "too_large", "request body too large");
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -493,10 +495,17 @@ function publicIdentity(i: IdentityConfig): { id: string; handle: string; public
 // Session handling, signature/replay/rate checks, sequence counter, expiry
 // alarms and held notices. Membership rules stay in each subclass.
 
+type RouteResult =
+  | { ok: true; seq?: number; duplicate?: boolean; acked?: boolean }
+  | { ok: false; code: string; message: string };
+const routeErr = (code: string, message: string): RouteResult => ({ ok: false, code, message });
+
 abstract class BrokerBase implements DurableObject {
   protected ctx: DurableObjectState;
   protected env: Env;
   protected sessions = new Map<WebSocket, Session>();
+  /** Last HTTP poll per identity (polling transport presence; memory only). */
+  protected lastPoll = new Map<string, number>();
   protected seen = new Map<string, SeenEntry>();
   protected notices = new Map<string, HeldNotice[]>();
   protected msgRate = new WindowCounter();
@@ -640,7 +649,62 @@ abstract class BrokerBase implements DurableObject {
   }
 
   protected isOnline(identity: string): boolean {
-    return this.socketFor(identity) !== undefined;
+    return this.socketFor(identity) !== undefined || Date.now() - (this.lastPoll.get(identity) ?? 0) < 30_000;
+  }
+
+  /**
+   * HTTP polling transport auth: signed request, audience+scope+action bound.
+   * Canonical: `http:v1:<host>:<scope>:<action>:<id>:<timestampMs>`.
+   * Returns the member or an error Response. Same membership/key as WS auth.
+   */
+  protected async httpAuth(body: Record<string, unknown>, members: IdentityConfig[], host: string, scope: string, action: string): Promise<IdentityConfig | Response> {
+    const id = typeof body.id === "string" ? body.id : "";
+    const ts = typeof body.timestamp === "number" ? body.timestamp : NaN;
+    const signature = typeof body.signature === "string" ? body.signature : "";
+    const who = members.find((x) => x.id === id);
+    if (!who?.publicKey || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > SKEW_MS) {
+      return jsonError(403, "not_a_member", "unknown member or stale timestamp");
+    }
+    if (!(await verifyEd25519(who.publicKey, `http:v1:${host}:${scope}:${action}:${id}:${ts}`, signature))) {
+      return jsonError(403, "bad_signature", "bad signature");
+    }
+    return who;
+  }
+
+  /** Validate the envelope carried in an HTTP send body. Returns it or an error Response. */
+  protected httpEnvelope(body: Record<string, unknown>): Envelope | Response {
+    const envlp = body.envelope as Envelope | undefined;
+    if (!envlp || typeof envlp !== "object" || Array.isArray(envlp) || typeof envlp.type !== "string" ||
+        typeof envlp.id !== "string" || !ENV_ID_RE.test(envlp.id)) {
+      return jsonError(400, "bad_envelope", "body.envelope must carry a type and an id matching ^[A-Za-z0-9_-]{1,128}$");
+    }
+    if (JSON.stringify(envlp).length > this.maxBytes()) return jsonError(413, "too_large", "envelope exceeds size cap");
+    return envlp;
+  }
+
+  protected httpRouteResponse(result: RouteResult, forId: string): Response {
+    if (!result.ok) return jsonError(result.code === "rate_limited" ? 429 : 403, result.code, result.message);
+    return Response.json({ ok: true, forId, ...(result.seq !== undefined ? { seq: result.seq } : {}),
+      ...(result.duplicate ? { duplicate: true } : {}), ...(result.acked !== undefined ? { acked: result.acked } : {}) });
+  }
+
+  /** Drain held broker notices (ack/expired) for a polling identity. */
+  protected takeNotices(identity: string): Envelope[] {
+    const arr = (this.notices.get(identity) ?? []).filter((n) => n.expiresAt > Date.now());
+    this.notices.delete(identity);
+    return arr.map((n) => n.envelope);
+  }
+
+  /** Long-poll: re-collect until non-empty or waitMs (capped 25s) elapses. */
+  protected async longPoll<T>(waitMs: unknown, collect: () => T[]): Promise<T[]> {
+    const wait = Math.min(Math.max(typeof waitMs === "number" && Number.isFinite(waitMs) ? waitMs : 0, 0), 25_000);
+    const deadline = Date.now() + wait;
+    for (;;) {
+      this.expirePending();
+      const got = collect();
+      if (got.length > 0 || Date.now() >= deadline) return got;
+      await new Promise((r) => setTimeout(r, Math.min(250, deadline - Date.now())));
+    }
   }
 
   /**
@@ -815,14 +879,11 @@ abstract class BrokerBase implements DurableObject {
     if (e) e.purged = true;
   }
 
-  /** Per-identity + per-scope message rate gate. Sends rate_limited and returns false when tripped. */
-  protected checkMessageRate(ws: WebSocket, sender: string, scope: string, forId: string): boolean {
+  /** Per-identity + per-scope message rate gate. */
+  protected checkMessageRate(sender: string, scope: string): boolean {
     const perIdentity = envInt(this.env, "RATE_LIMIT_PER_IDENTITY_PER_MIN", 120);
     const perScope = envInt(this.env, "RATE_LIMIT_PER_SCOPE_PER_MIN", 600);
-    if (this.msgRate.count(`id:${scope}:${sender}`) >= perIdentity || this.msgRate.count(`scope:${scope}`) >= perScope) {
-      this.sendError(ws, sender, "rate_limited", "message rate limit reached; retry later", forId);
-      return false;
-    }
+    if (this.msgRate.count(`id:${scope}:${sender}`) >= perIdentity || this.msgRate.count(`scope:${scope}`) >= perScope) return false;
     this.msgRate.record(`id:${scope}:${sender}`);
     this.msgRate.record(`scope:${scope}`);
     return true;
@@ -861,12 +922,9 @@ abstract class BrokerBase implements DurableObject {
   }
 
   /** Control-frame (key_bundle/key_request) rate gate, separate from chat rate. */
-  protected checkControlRate(ws: WebSocket, sender: string, scope: string, forId: string): boolean {
+  protected checkControlRate(sender: string, scope: string): boolean {
     const limit = envInt(this.env, "CONTROL_RATE_LIMIT_PER_MIN", 240);
-    if (this.msgRate.count(`ctl:${scope}:${sender}`) >= limit) {
-      this.sendError(ws, sender, "rate_limited", "control frame rate limit reached; retry later", forId);
-      return false;
-    }
+    if (this.msgRate.count(`ctl:${scope}:${sender}`) >= limit) return false;
     this.msgRate.record(`ctl:${scope}:${sender}`);
     return true;
   }
@@ -1002,7 +1060,7 @@ export class PairBroker extends BrokerBase {
         })),
       });
     }
-    if (url.pathname.startsWith("/pair/")) return this.handlePairing(request, url.pathname);
+    if (url.pathname.startsWith("/pair/")) return this.handlePairing(request, url.pathname, url.host);
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("expected websocket", { status: 426 });
     }
@@ -1016,7 +1074,7 @@ export class PairBroker extends BrokerBase {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private async handlePairing(request: Request, path: string): Promise<Response> {
+  private async handlePairing(request: Request, path: string, host: string): Promise<Response> {
     if (path === "/pair/status") {
       const { list, source } = this.allowlist();
       return Response.json({ state: this.pairState(), source, e2eReady: this.requiredNow(e2eReady(list)) });
@@ -1027,8 +1085,11 @@ export class PairBroker extends BrokerBase {
     // runtime — the next request on the pooled connection intermittently
     // gets a proxy 503 "worker restarted mid-request" (observed ~1/3 of
     // rooms-smoke runs at pair-create after a bootstrap 403).
-    const body = await readJsonBody(request);
+    const body = await readJsonBody(request, path === "/pair/send" ? MAX_SEND_BODY : MAX_HTTP_BODY);
     if (body instanceof Response) return body;
+    // HTTP polling transport works in both registered and static-allowlist modes.
+    if (path === "/pair/send") return this.pairHttpSend(body, host);
+    if (path === "/pair/poll") return this.pairHttpPoll(body, host);
     if (this.allowlist().source === "static") {
       return jsonError(409, "static_allowlist", "pairing is disabled: broker uses a static ALLOWLIST_JSON");
     }
@@ -1204,12 +1265,18 @@ export class PairBroker extends BrokerBase {
       await this.handleAuth(ws, session, envlp);
       return;
     }
-    if (envlp.type === "ack") return this.handleAck(ws, session, envlp);
+    if (envlp.type === "ack" || envlp.type === "message") {
+      const result = envlp.type === "ack"
+        ? await this.handleAck(session.identity as string, envlp)
+        : await this.routeMessage(session.identity as string, envlp);
+      if (!result.ok) this.sendError(ws, session.identity as string, result.code, result.message, envlp.id);
+      else if (envlp.type === "message") this.sendReceipt(ws, session.identity as string, envlp.id, result.seq ?? 0, result.duplicate);
+      return;
+    }
     if (envlp.type === "heartbeat") {
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
-    if (envlp.type === "message") return this.routeMessage(ws, session, envlp);
     this.sendError(ws, session.identity ?? "unknown", "unsupported_type", `unsupported envelope type: ${envlp.type}`, envlp.id);
   }
 
@@ -1244,77 +1311,111 @@ export class PairBroker extends BrokerBase {
     }
   }
 
-  private async routeMessage(ws: WebSocket, session: Session, envlp: Envelope): Promise<void> {
-    const senderId = session.identity as string;
-    if (envlp.from !== senderId) {
-      this.sendError(ws, senderId, "from_mismatch", "envelope from does not match authenticated identity", envlp.id);
-      return;
-    }
+  /** Route one pair message (WS or HTTP transport; identical checks). */
+  private async routeMessage(senderId: string, envlp: Envelope): Promise<RouteResult> {
+    if (envlp.from !== senderId) return routeErr("from_mismatch", "envelope from does not match authenticated identity");
     const list = this.allowlist().list;
-    const sender = list.find((i) => i.id === senderId) as IdentityConfig;
+    const sender = list.find((i) => i.id === senderId);
+    if (!sender) return routeErr("not_a_member", "sender is not a pair member");
     const target = list.find((i) => i.id === envlp.to) ?? list.find((i) => i.handle === envlp.to);
-    if (!target) {
-      this.sendError(ws, senderId, "unknown_handle", `unknown handle @${envlp.to}`, envlp.id);
-      return;
-    }
-    if (target.id === senderId) {
-      this.sendError(ws, senderId, "cannot_message_self", "cannot message self", envlp.id);
-      return;
-    }
+    if (!target) return routeErr("unknown_handle", `unknown handle @${envlp.to}`);
+    if (target.id === senderId) return routeErr("cannot_message_self", "cannot message self");
     const sig = await verifyMessageSignature(envlp, sender, target.id, this.sigWindowMs(), {
       e2eRequired: this.requiredNow(e2eReady(list)),
       expectEnc: "hpke-v1",
       allowPlaintext: this.allowPlaintext(),
     });
-    if (!sig.ok) {
-      this.sendError(ws, senderId, sig.code, sig.message, envlp.id);
-      return;
-    }
+    if (!sig.ok) return routeErr(sig.code, sig.message);
     const replay = this.replayState(envlp, this.pending.has(envlp.id));
-    if (replay === "duplicate") {
-      this.sendReceipt(ws, senderId, envlp.id, this.pending.get(envlp.id)!.envelope.seq ?? 0, true);
-      return;
+    if (replay === "duplicate") return { ok: true, seq: this.pending.get(envlp.id)!.envelope.seq ?? 0, duplicate: true };
+    if (replay === "replay") return routeErr("replay_rejected", "envelope id already used");
+    if (!this.checkMessageRate(senderId, `pair:${this.env.PAIR_ID ?? "default-pair"}`)) {
+      return routeErr("rate_limited", "message rate limit reached; retry later");
     }
-    if (replay === "replay") {
-      this.sendError(ws, senderId, "replay_rejected", "envelope id already used", envlp.id);
-      return;
-    }
-    if (!this.checkMessageRate(ws, senderId, `pair:${this.env.PAIR_ID ?? "default-pair"}`, envlp.id)) return;
     const seq = await this.nextSeq();
     const routed: Envelope = { ...envlp, from: senderId, to: target.id, seq };
     const pending: PairPending = { envelope: routed, recipient: target.id, expiresAt: Date.now() + this.ttlMs(), delivered: false };
     this.pending.set(routed.id, pending);
     this.markSeen(routed);
     this.scheduleAlarm(pending.expiresAt);
-    this.sendReceipt(ws, senderId, routed.id, seq);
     const recipientWs = this.socketFor(target.id);
     if (recipientWs) {
       this.send(recipientWs, routed);
       pending.delivered = true;
     }
+    return { ok: true, seq };
   }
 
-  private async handleAck(ws: WebSocket, session: Session, envlp: Envelope): Promise<void> {
+  /** Apply a recipient-signed ack (WS envelope, HTTP send, or poll-body ack). */
+  private async handleAck(ackerId: string, envlp: Envelope): Promise<RouteResult> {
     const payload = (envlp.payload && typeof envlp.payload === "object" ? envlp.payload : {}) as Record<string, unknown>;
     const ackFor = typeof payload.ackFor === "string" ? payload.ackFor : "";
     const p = this.pending.get(ackFor);
-    if (!p) return;
-    if (p.recipient !== session.identity) {
-      this.sendError(ws, session.identity ?? "unknown", "ack_mismatch", "ack from non-recipient", envlp.id);
-      return;
-    }
-    const acker = this.allowlist().list.find((i) => i.id === session.identity);
+    if (!p) return { ok: true, acked: false };
+    if (p.recipient !== ackerId) return routeErr("ack_mismatch", "ack from non-recipient");
+    const acker = this.allowlist().list.find((i) => i.id === ackerId);
     if (!(await this.ackSignatureOk(acker, payload, p.envelope.from, ackFor))) {
-      this.sendError(ws, session.identity ?? "unknown", "bad_ack_signature", "ack must carry the recipient's signature over ack:v1:<recipient>:<sender>:<id>; message stays held", envlp.id);
-      return;
+      return routeErr("bad_ack_signature", "ack must carry the recipient's signature over ack:v1:<recipient>:<sender>:<id>; message stays held");
     }
-    if (!this.pending.has(ackFor)) return; // purged while verifying
+    if (!this.pending.has(ackFor)) return { ok: true, acked: false }; // purged while verifying
     this.pending.delete(ackFor);
     this.markPurged(ackFor);
-    const senderWs = this.socketFor(p.envelope.from);
-    if (senderWs) {
-      this.send(senderWs, makeEnvelope(session.identity as string, p.envelope.from, "ack", { ackFor, sig: payload.sig }, envlp.id));
+    this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig }, envlp.id));
+    return { ok: true, acked: true };
+  }
+
+  /** POST /pair/send {id,timestamp,signature,envelope} — HTTP polling transport. */
+  private async pairHttpSend(body: Record<string, unknown>, host: string): Promise<Response> {
+    this.expirePending();
+    const scope = `pair:${this.env.PAIR_ID ?? "default-pair"}`;
+    const who = await this.httpAuth(body, this.allowlist().list, host, scope, "send");
+    if (who instanceof Response) return who;
+    const envlp = this.httpEnvelope(body);
+    if (envlp instanceof Response) return envlp;
+    if (envlp.type !== "message" && envlp.type !== "ack") {
+      return jsonError(400, "unsupported_type", `unsupported envelope type: ${envlp.type}`);
     }
+    const result = envlp.type === "ack" ? await this.handleAck(who.id, envlp) : await this.routeMessage(who.id, envlp);
+    return this.httpRouteResponse(result, envlp.id);
+  }
+
+  /**
+   * POST /pair/poll {id,timestamp,signature,acks?:[{ackFor,sig}],waitMs?}
+   * Returns held envelopes for the caller plus broker notices (ack/expired).
+   * Polling never purges: only a signed ack does.
+   */
+  private async pairHttpPoll(body: Record<string, unknown>, host: string): Promise<Response> {
+    const scope = `pair:${this.env.PAIR_ID ?? "default-pair"}`;
+    const list = this.allowlist().list;
+    const who = await this.httpAuth(body, list, host, scope, "poll");
+    if (who instanceof Response) return who;
+    const wasOnline = this.isOnline(who.id);
+    this.lastPoll.set(who.id, Date.now());
+    const peer = list.find((i) => i.id !== who.id);
+    if (!wasOnline && peer) {
+      const peerWs = this.socketFor(peer.id);
+      if (peerWs) this.send(peerWs, makeEnvelope("broker", peer.id, "presence", { event: "peer_online", ...publicIdentity(who) }));
+    }
+    await this.syncE2eFlag(e2eReady(list));
+    for (const ack of Array.isArray(body.acks) ? body.acks.slice(0, 100) : []) {
+      const a = ack as Record<string, unknown>;
+      if (a && typeof a.ackFor === "string") {
+        await this.handleAck(who.id, makeEnvelope(who.id, "broker", "ack", { ackFor: a.ackFor, sig: a.sig }));
+      }
+    }
+    const envelopes = await this.longPoll(body.waitMs, () => {
+      this.lastPoll.set(who.id, Date.now());
+      const held = [...this.pending.values()].filter((p) => p.recipient === who.id).map((p) => { p.delivered = true; return p.envelope; });
+      return [...this.takeNotices(who.id), ...held];
+    });
+    return Response.json({
+      ok: true, transport: "http", scope, pairId: this.env.PAIR_ID ?? "default-pair",
+      identity: who.id, handle: who.handle, publicKey: who.publicKey,
+      ...(who.encryptionPublicKey ? { encryptionPublicKey: who.encryptionPublicKey } : {}),
+      e2eReady: this.requiredNow(e2eReady(list)),
+      peer: peer ? publicIdentity(peer) : null,
+      envelopes,
+    });
   }
 }
 
@@ -1479,7 +1580,7 @@ export class RoomBroker extends BrokerBase {
         })),
       });
     }
-    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|leave|remove|enckey|status|relay|policy)$/.exec(url.pathname);
+    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (!m) return jsonError(404, "not_found", "unknown room path");
     const [, roomId, action] = m;
     if (action === "status") {
@@ -1497,11 +1598,13 @@ export class RoomBroker extends BrokerBase {
     if (request.method !== "POST") return jsonError(405, "method_not_allowed", "use POST");
     // Body first, early errors after — see handlePairing: an unread request
     // body intermittently 503s the next pooled-connection request locally.
-    const body = await readJsonBody(request);
+    const body = await readJsonBody(request, action === "send" ? MAX_SEND_BODY : MAX_HTTP_BODY);
     if (body instanceof Response) return body;
     if (action === "create" && request.headers.get("x-network-member") !== "1" && !(await bootstrapOk(this.env, request))) {
       return jsonError(403, "bootstrap_required", "room-create requires the bootstrap token or network membership");
     }
+    if (action === "send") return this.roomHttpSend(roomId, body, url.host);
+    if (action === "poll") return this.roomHttpPoll(roomId, body, url.host);
     if (action === "create") return this.roomCreate(roomId, body);
     if (action === "join") return this.roomJoin(roomId, body, clientIp(request));
     if (action === "invite") return this.roomInvite(roomId, body);
@@ -1792,13 +1895,19 @@ export class RoomBroker extends BrokerBase {
       await this.handleAuth(ws, session, envlp);
       return;
     }
-    if (envlp.type === "ack") return this.handleAck(ws, session, envlp);
+    if (envlp.type === "ack" || envlp.type === "message" || envlp.type === "key_bundle" || envlp.type === "key_request") {
+      const senderId = session.identity as string;
+      const result = envlp.type === "ack" ? await this.handleAck(senderId, envlp)
+        : envlp.type === "message" ? await this.routeMessage(senderId, envlp)
+        : await this.routeControl(senderId, envlp);
+      if (!result.ok) this.sendError(ws, senderId, result.code, result.message, envlp.id);
+      else if (envlp.type !== "ack") this.sendReceipt(ws, senderId, envlp.id, result.seq ?? 0, result.duplicate);
+      return;
+    }
     if (envlp.type === "heartbeat") {
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
-    if (envlp.type === "message") return this.routeMessage(ws, session, envlp);
-    if (envlp.type === "key_bundle" || envlp.type === "key_request") return this.routeControl(ws, session, envlp);
     this.sendError(ws, session.identity ?? "unknown", "unsupported_type", `unsupported envelope type: ${envlp.type}`, envlp.id);
   }
 
@@ -1828,59 +1937,35 @@ export class RoomBroker extends BrokerBase {
     }));
   }
 
-  private async routeMessage(ws: WebSocket, session: Session, envlp: Envelope): Promise<void> {
-    const senderId = session.identity as string;
-    if (!this.meta) {
-      this.sendError(ws, senderId, "room_not_found", "room no longer exists", envlp.id);
-      return;
-    }
+  /** Route one room message (WS or HTTP transport; identical checks). */
+  private async routeMessage(senderId: string, envlp: Envelope): Promise<RouteResult> {
+    if (!this.meta) return routeErr("room_not_found", "room no longer exists");
     const roomId = this.meta.roomId;
-    if (envlp.from !== senderId) {
-      this.sendError(ws, senderId, "from_mismatch", "envelope from does not match authenticated identity", envlp.id);
-      return;
-    }
+    if (envlp.from !== senderId) return routeErr("from_mismatch", "envelope from does not match authenticated identity");
     if ((envlp.room !== undefined && envlp.room !== roomId) || (envlp.to !== roomId && envlp.to !== `room:${roomId}`)) {
-      this.sendError(ws, senderId, "unknown_room", `message must be addressed to room ${roomId}`, envlp.id);
-      return;
+      return routeErr("unknown_room", `message must be addressed to room ${roomId}`);
     }
     const sender = this.members.find((x) => x.id === senderId);
-    if (!sender) {
-      this.sendError(ws, senderId, "not_a_member", "sender is not a room member", envlp.id);
-      return;
-    }
+    if (!sender) return routeErr("not_a_member", "sender is not a room member");
     const sig = await verifyMessageSignature(envlp, sender, roomId, this.sigWindowMs(), {
       e2eRequired: this.roomRequired(),
       expectEnc: "senderkey-v1",
       allowPlaintext: this.allowPlaintext(),
     });
-    if (!sig.ok) {
-      this.sendError(ws, senderId, sig.code, sig.message, envlp.id);
-      return;
-    }
+    if (!sig.ok) return routeErr(sig.code, sig.message);
     const replay = this.replayState(envlp, this.pending.has(envlp.id));
-    if (replay === "duplicate") {
-      this.sendReceipt(ws, senderId, envlp.id, this.pending.get(envlp.id)!.envelope.seq ?? 0, true);
-      return;
-    }
-    if (replay === "replay") {
-      this.sendError(ws, senderId, "replay_rejected", "envelope id already used", envlp.id);
-      return;
-    }
-    if (!this.checkMessageRate(ws, senderId, `room:${roomId}`, envlp.id)) return;
+    if (replay === "duplicate") return { ok: true, seq: this.pending.get(envlp.id)!.envelope.seq ?? 0, duplicate: true };
+    if (replay === "replay") return routeErr("replay_rejected", "envelope id already used");
+    if (!this.checkMessageRate(senderId, `room:${roomId}`)) return routeErr("rate_limited", "message rate limit reached; retry later");
     const recipients = this.members.filter((x) => x.id !== senderId).map((x) => x.id);
     const seq = await this.nextSeq();
     const routed: Envelope = { ...envlp, from: senderId, to: roomId, room: roomId, seq };
-    this.sendReceipt(ws, senderId, routed.id, seq);
     if (recipients.length === 0) {
       this.markSeen(routed);
       this.markPurged(routed.id);
-      return;
+      return { ok: true, seq };
     }
-    const pending: RoomPending = {
-      envelope: routed,
-      unacked: new Set(recipients),
-      expiresAt: Date.now() + this.ttlMs(),
-    };
+    const pending: RoomPending = { envelope: routed, unacked: new Set(recipients), expiresAt: Date.now() + this.ttlMs() };
     this.pending.set(routed.id, pending);
     this.markSeen(routed);
     this.scheduleAlarm(pending.expiresAt);
@@ -1888,6 +1973,7 @@ export class RoomBroker extends BrokerBase {
       const recipientWs = this.socketFor(recipient);
       if (recipientWs) this.send(recipientWs, routed);
     }
+    return { ok: true, seq };
   }
 
   /**
@@ -1895,99 +1981,116 @@ export class RoomBroker extends BrokerBase {
    * member. Same hold/ack/purge/replay semantics as messages; the broker
    * carries sealed key bundles it cannot open and persists nothing.
    */
-  private async routeControl(ws: WebSocket, session: Session, envlp: Envelope): Promise<void> {
-    const senderId = session.identity as string;
-    if (!this.meta) {
-      this.sendError(ws, senderId, "room_not_found", "room no longer exists", envlp.id);
-      return;
-    }
+  private async routeControl(senderId: string, envlp: Envelope): Promise<RouteResult> {
+    if (!this.meta) return routeErr("room_not_found", "room no longer exists");
     const roomId = this.meta.roomId;
-    if (envlp.from !== senderId) {
-      this.sendError(ws, senderId, "from_mismatch", "envelope from does not match authenticated identity", envlp.id);
-      return;
-    }
-    if (envlp.room !== undefined && envlp.room !== roomId) {
-      this.sendError(ws, senderId, "unknown_room", `control frame must name room ${roomId}`, envlp.id);
-      return;
-    }
+    if (envlp.from !== senderId) return routeErr("from_mismatch", "envelope from does not match authenticated identity");
+    if (envlp.room !== undefined && envlp.room !== roomId) return routeErr("unknown_room", `control frame must name room ${roomId}`);
     const sender = this.members.find((x) => x.id === senderId);
     const target = this.members.find((x) => x.id === envlp.to);
-    if (!sender) {
-      this.sendError(ws, senderId, "not_a_member", "sender is not a room member", envlp.id);
-      return;
-    }
-    if (!target || target.id === senderId) {
-      this.sendError(ws, senderId, "unknown_handle", `unknown member @${envlp.to}`, envlp.id);
-      return;
-    }
-    if (!this.roomRequired()) {
-      this.sendError(ws, senderId, "e2e_not_ready", "room is not end-to-end encrypted yet", envlp.id);
-      return;
-    }
+    if (!sender) return routeErr("not_a_member", "sender is not a room member");
+    if (!target || target.id === senderId) return routeErr("unknown_handle", `unknown member @${envlp.to}`);
+    if (!this.roomRequired()) return routeErr("e2e_not_ready", "room is not end-to-end encrypted yet");
     if (envlp.type === "key_request") {
       const p = envlp.payload as Record<string, unknown> | null;
       if (!p || typeof p !== "object" || p.room !== roomId || p.sender !== target.id ||
           (p.epoch !== null && p.epoch !== undefined && (!Number.isSafeInteger(p.epoch) || (p.epoch as number) < 1))) {
-        this.sendError(ws, senderId, "bad_envelope", "key_request payload must be {room, sender, epoch|null}", envlp.id);
-        return;
+        return routeErr("bad_envelope", "key_request payload must be {room, sender, epoch|null}");
       }
     }
     const sig = await verifyMessageSignature(envlp, sender, target.id, this.sigWindowMs(), {
       e2eRequired: true,
       ...(envlp.type === "key_bundle" ? { expectEnc: "hpke-v1" } : {}),
     });
-    if (!sig.ok) {
-      this.sendError(ws, senderId, sig.code, sig.message, envlp.id);
-      return;
-    }
+    if (!sig.ok) return routeErr(sig.code, sig.message);
     const replay = this.replayState(envlp, this.pending.has(envlp.id));
-    if (replay === "duplicate") {
-      this.sendReceipt(ws, senderId, envlp.id, this.pending.get(envlp.id)!.envelope.seq ?? 0, true);
-      return;
-    }
-    if (replay === "replay") {
-      this.sendError(ws, senderId, "replay_rejected", "envelope id already used", envlp.id);
-      return;
-    }
-    if (!this.checkControlRate(ws, senderId, `room:${roomId}`, envlp.id)) return;
+    if (replay === "duplicate") return { ok: true, seq: this.pending.get(envlp.id)!.envelope.seq ?? 0, duplicate: true };
+    if (replay === "replay") return routeErr("replay_rejected", "envelope id already used");
+    if (!this.checkControlRate(senderId, `room:${roomId}`)) return routeErr("rate_limited", "control frame rate limit reached; retry later");
     const seq = await this.nextSeq();
     const routed: Envelope = { ...envlp, from: senderId, to: target.id, room: roomId, seq };
-    const pending: RoomPending = {
-      envelope: routed,
-      unacked: new Set([target.id]),
-      expiresAt: Date.now() + this.ttlMs(),
-    };
+    const pending: RoomPending = { envelope: routed, unacked: new Set([target.id]), expiresAt: Date.now() + this.ttlMs() };
     this.pending.set(routed.id, pending);
     this.markSeen(routed);
     this.scheduleAlarm(pending.expiresAt);
-    this.sendReceipt(ws, senderId, routed.id, seq);
     const recipientWs = this.socketFor(target.id);
     if (recipientWs) this.send(recipientWs, routed);
+    return { ok: true, seq };
   }
 
-  private async handleAck(ws: WebSocket, session: Session, envlp: Envelope): Promise<void> {
+  /** Apply a recipient-signed ack (WS envelope, HTTP send, or poll-body ack). */
+  private async handleAck(ackerId: string, envlp: Envelope): Promise<RouteResult> {
     const payload = (envlp.payload && typeof envlp.payload === "object" ? envlp.payload : {}) as Record<string, unknown>;
     const ackFor = typeof payload.ackFor === "string" ? payload.ackFor : "";
     const p = this.pending.get(ackFor);
-    if (!p) return;
-    if (!p.unacked.has(session.identity as string)) {
-      this.sendError(ws, session.identity ?? "unknown", "ack_mismatch", "ack from non-recipient or duplicate ack", envlp.id);
-      return;
-    }
-    const acker = this.members.find((x) => x.id === session.identity);
+    if (!p) return { ok: true, acked: false };
+    if (!p.unacked.has(ackerId)) return routeErr("ack_mismatch", "ack from non-recipient or duplicate ack");
+    const acker = this.members.find((x) => x.id === ackerId);
     if (!(await this.ackSignatureOk(acker, payload, p.envelope.from, ackFor))) {
-      this.sendError(ws, session.identity ?? "unknown", "bad_ack_signature", "ack must carry the recipient's signature over ack:v1:<recipient>:<sender>:<id>; message stays held", envlp.id);
-      return;
+      return routeErr("bad_ack_signature", "ack must carry the recipient's signature over ack:v1:<recipient>:<sender>:<id>; message stays held");
     }
-    if (!p.unacked.delete(session.identity as string)) return; // raced with another ack while verifying
-    const senderWs = this.socketFor(p.envelope.from);
-    if (senderWs) {
-      this.send(senderWs, makeEnvelope(session.identity as string, p.envelope.from, "ack", { ackFor, sig: payload.sig, room: this.meta?.roomId }, envlp.id));
-    }
+    if (!p.unacked.delete(ackerId)) return { ok: true, acked: false }; // raced with another ack while verifying
+    this.notify(p.envelope.from, makeEnvelope(ackerId, p.envelope.from, "ack", { ackFor, sig: payload.sig, room: this.meta?.roomId }, envlp.id));
     if (p.unacked.size === 0) {
       this.pending.delete(ackFor);
       this.markPurged(ackFor);
     }
+    return { ok: true, acked: true };
+  }
+
+  /** POST /rooms/:id/send {id,timestamp,signature,envelope} — HTTP polling transport. */
+  private async roomHttpSend(roomId: string, body: Record<string, unknown>, host: string): Promise<Response> {
+    this.expirePending();
+    if (!this.meta) return jsonError(404, "room_not_found", "no such room");
+    const who = await this.httpAuth(body, this.members, host, `room:${roomId}`, "send");
+    if (who instanceof Response) return who;
+    const envlp = this.httpEnvelope(body);
+    if (envlp instanceof Response) return envlp;
+    await this.touch();
+    const result = envlp.type === "ack" ? await this.handleAck(who.id, envlp)
+      : envlp.type === "message" ? await this.routeMessage(who.id, envlp)
+      : envlp.type === "key_bundle" || envlp.type === "key_request" ? await this.routeControl(who.id, envlp)
+      : routeErr("unsupported_type", `unsupported envelope type: ${envlp.type}`);
+    return this.httpRouteResponse(result, envlp.id);
+  }
+
+  /**
+   * POST /rooms/:id/poll {id,timestamp,signature,acks?:[{ackFor,sig}],waitMs?}
+   * Returns held envelopes for the caller (messages + key control) plus
+   * broker notices. Polling never purges: only a signed ack does.
+   */
+  private async roomHttpPoll(roomId: string, body: Record<string, unknown>, host: string): Promise<Response> {
+    if (!this.meta) return jsonError(404, "room_not_found", "no such room");
+    const who = await this.httpAuth(body, this.members, host, `room:${roomId}`, "poll");
+    if (who instanceof Response) return who;
+    const wasOnline = this.isOnline(who.id);
+    this.lastPoll.set(who.id, Date.now());
+    await this.touch();
+    await this.syncE2eFlag(e2eReady(this.members));
+    if (!wasOnline) {
+      this.broadcast(who.id, makeEnvelope("broker", "unknown", "presence", {
+        event: "member_online", room: roomId, member: publicIdentity(who),
+      }));
+    }
+    for (const ack of Array.isArray(body.acks) ? body.acks.slice(0, 100) : []) {
+      const a = ack as Record<string, unknown>;
+      if (a && typeof a.ackFor === "string") {
+        await this.handleAck(who.id, makeEnvelope(who.id, "broker", "ack", { ackFor: a.ackFor, sig: a.sig }));
+      }
+    }
+    const envelopes = await this.longPoll(body.waitMs, () => {
+      this.lastPoll.set(who.id, Date.now());
+      const held = [...this.pending.values()].filter((p) => p.unacked.has(who.id)).map((p) => p.envelope);
+      return [...this.takeNotices(who.id), ...held];
+    });
+    return Response.json({
+      ok: true, transport: "http", scope: `room:${roomId}`, room: roomId,
+      identity: who.id, handle: who.handle, publicKey: who.publicKey,
+      ...(who.encryptionPublicKey ? { encryptionPublicKey: who.encryptionPublicKey } : {}),
+      e2eReady: this.roomRequired(),
+      members: this.memberList(),
+      envelopes,
+    });
   }
 }
 
@@ -2151,7 +2254,7 @@ async function checkCreateLimit(request: Request, env: Env): Promise<Response | 
  * answered 413; an unread body would intermittently 503 the next pooled
  * connection request in the local runtime.
  */
-async function readBodyCapped(request: Request): Promise<string | Response> {
+async function readBodyCapped(request: Request, cap = MAX_HTTP_BODY): Promise<string | Response> {
   if (!request.body) return "";
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -2162,7 +2265,7 @@ async function readBodyCapped(request: Request): Promise<string | Response> {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.length;
-    if (total > MAX_HTTP_BODY) {
+    if (total > cap) {
       over = true;
       chunks.length = 0;
       if (total > HARD_DRAIN) { try { await reader.cancel(); } catch { /* noop */ } break; }
@@ -2231,7 +2334,7 @@ export default {
     }
     if (url.pathname.startsWith("/pair/")) {
       if (request.method !== "POST") return pairStub().fetch(request);
-      const text = await readBodyCapped(request);
+      const text = await readBodyCapped(request, url.pathname === "/pair/send" ? MAX_SEND_BODY : MAX_HTTP_BODY);
       if (text instanceof Response) return text;
       const inner = bufferedRequest(request, text);
       if (url.pathname === "/pair/create") {
@@ -2302,7 +2405,7 @@ export default {
       }
       return registryPost(env, "/members/tree", {});
     }
-    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|leave|remove|enckey|status|relay|policy)$/.exec(url.pathname);
+    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (roomMatch) {
       if (roomMatch[2] === "relay") {
         if (request.headers.get("Upgrade") !== "websocket") {
@@ -2313,7 +2416,7 @@ export default {
       }
       const stub = env.ROOM.get(env.ROOM.idFromName(roomMatch[1]));
       if (request.method === "POST") {
-        const text = await readBodyCapped(request);
+        const text = await readBodyCapped(request, roomMatch[2] === "send" ? MAX_SEND_BODY : MAX_HTTP_BODY);
         if (text instanceof Response) return text;
         const res = await stub.fetch(bufferedRequest(request, text));
         if (res.ok && roomMatch[2] === "join") await registerNetworkMember(env, text, res);

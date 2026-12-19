@@ -412,6 +412,41 @@ export function roomRelayUrl(base, roomId) {
   return `${brokerHttpBase(base).replace(/^http/, "ws")}/rooms/${roomId}/relay`;
 }
 
+// --- HTTP polling transport ---------------------------------------------------
+// For agents whose sandbox proxy rejects WebSocket upgrades but allows HTTPS.
+// Identical envelopes/E2E/pinning; only the carriage differs. Requests are
+// signed `http:v1:<host>:<scope>:<action>:<id>:<timestampMs>`.
+
+export function httpScope({ roomId = null, pairId = "default-pair" } = {}) {
+  return roomId ? `room:${roomId}` : `pair:${pairId}`;
+}
+
+function httpAuthFields(base, identity, scopeOpts, action) {
+  const host = new URL(brokerHttpBase(base)).host;
+  const timestamp = Date.now();
+  return {
+    id: identity.id, timestamp,
+    signature: signWithIdentity(identity, `http:v1:${host}:${httpScope(scopeOpts)}:${action}:${identity.id}:${timestamp}`),
+  };
+}
+
+/** POST one signed envelope via HTTP. Returns {ok, forId, seq?, duplicate?, acked?}. */
+export function httpSend(base, identity, scopeOpts, envelopeToSend) {
+  const path = scopeOpts?.roomId ? `/rooms/${scopeOpts.roomId}/send` : "/pair/send";
+  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "send"), envelope: envelopeToSend });
+}
+
+/**
+ * POST a poll: optionally piggyback signed acks [{ackFor, sig}] (purges held
+ * envelopes) and long-poll waitMs (broker caps 25s). Returns scope state
+ * (members/peer, e2eReady) plus held `envelopes` for the caller. Polling
+ * alone never purges; unacked envelopes return on the next poll.
+ */
+export function httpPoll(base, identity, scopeOpts, { acks = [], waitMs = 0 } = {}) {
+  const path = scopeOpts?.roomId ? `/rooms/${scopeOpts.roomId}/poll` : "/pair/poll";
+  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "poll"), acks, waitMs });
+}
+
 function envelope(from, to, type, payload, id = crypto.randomUUID()) {
   return { from, to, id, timestamp: new Date().toISOString(), type, payload };
 }
@@ -465,6 +500,9 @@ export class RelayClient extends EventEmitter {
     skippedKeyCap = 256,
     senderKeyEpochCap = 4,
     wsHeaders = undefined,
+    transport = "ws",
+    pollWaitMs = 20_000,
+    pairId = "default-pair",
   }) {
     super();
     this.roomId = roomId ?? (/\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/relay/.exec(url)?.[1] ?? null);
@@ -479,6 +517,14 @@ export class RelayClient extends EventEmitter {
     this.receiptTimeoutMs = receiptTimeoutMs;
     this.confirmTimeoutMs = confirmTimeoutMs;
     this.wsHeaders = wsHeaders;
+    this.transport = transport === "http" ? "http" : "ws";
+    this.pollWaitMs = pollWaitMs;
+    this.pairId = pairId;
+    this.httpReady = false;
+    this.httpOutbox = [];
+    this.httpAcks = [];
+    this.httpFlushing = false;
+    this.pollWake = null;
     this.pins = new PinStore(pinStoreFile);
     this.trustedSeed = { ...trusted };
     this.scopeId = null; // "pair:<pairId>" | "room:<roomId>", from the signed challenge
@@ -856,6 +902,10 @@ export class RelayClient extends EventEmitter {
 
   connect() {
     this.manuallyClosed = false;
+    if (this.transport === "http") {
+      void this.#pollLoop();
+      return this.ready;
+    }
     const ws = new WebSocket(this.url, this.wsHeaders ? { headers: this.wsHeaders } : undefined);
     this.ws = ws;
     ws.on("open", () => this.emit("open"));
@@ -875,6 +925,8 @@ export class RelayClient extends EventEmitter {
 
   close() {
     this.manuallyClosed = true;
+    this.httpReady = false;
+    this.pollWake?.();
     this.#stopPing();
     try { this.ws?.close(); } catch { /* noop */ }
     this.#saveE2eState();
@@ -899,7 +951,7 @@ export class RelayClient extends EventEmitter {
 
   #startPing() {
     this.#stopPing();
-    if (this.pingMs > 0) {
+    if (this.pingMs > 0 && this.transport === "ws") {
       this.pingTimer = setInterval(() => {
         if (this.ws?.readyState === WebSocket.OPEN) this.ws.send("ping");
       }, this.pingMs);
@@ -909,12 +961,110 @@ export class RelayClient extends EventEmitter {
   }
 
   #assertOpen() {
+    if (this.transport === "http") {
+      if (!this.httpReady) throw new Error("http transport not authenticated yet");
+      return;
+    }
     if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("socket not open");
   }
 
   #send(envlp) {
     this.#assertOpen();
+    if (this.transport === "http") {
+      this.httpOutbox.push(envlp);
+      void this.#flushHttpOutbox();
+      return;
+    }
     this.ws.send(JSON.stringify(envlp));
+  }
+
+  async #flushHttpOutbox() {
+    if (this.httpFlushing) return;
+    this.httpFlushing = true;
+    try {
+      while (this.httpOutbox.length > 0 && !this.manuallyClosed) {
+        const envlp = this.httpOutbox.shift();
+        try {
+          const res = await httpSend(brokerHttpBase(this.url), this.identity,
+            { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId }, envlp);
+          if (res.seq !== undefined) {
+            this.#handleFrame(JSON.stringify(envelope("broker", this.identity.id, "receipt",
+              { event: "accepted", forId: envlp.id, seq: res.seq, ...(res.duplicate ? { duplicate: true } : {}) })));
+          }
+        } catch (err) {
+          this.#emitError(err.code ?? "http_send_failed", `http send failed: ${err.message}`, envlp.id);
+        }
+      }
+    } finally {
+      this.httpFlushing = false;
+    }
+  }
+
+  /**
+   * HTTP polling loop: long-poll, feed held envelopes through the exact same
+   * frame pipeline as WebSocket, piggyback acks on the next poll. First poll
+   * doubles as authentication (signed request; scope/members/e2eReady in the
+   * response, pin-checked like the WS authenticated frame).
+   */
+  async #pollLoop() {
+    let first = true;
+    while (!this.manuallyClosed) {
+      try {
+        const acks = this.httpAcks.splice(0, this.httpAcks.length);
+        const wake = new Promise((r) => { this.pollWake = r; });
+        const pollPromise = httpPoll(brokerHttpBase(this.url), this.identity,
+          { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId },
+          { acks, waitMs: first ? 0 : this.pollWaitMs });
+        const res = await Promise.race([pollPromise, wake.then(() => null)]);
+        if (this.manuallyClosed) return;
+        if (res === null) continue; // woken to flush acks sooner; in-flight poll result is discarded (envelopes stay held)
+        if (typeof res.scope !== "string" || (this.roomId ? res.scope !== `room:${this.roomId}` : !/^pair:[A-Za-z0-9._-]{1,64}$/.test(res.scope))) {
+          this.#fatal("scope_mismatch", `broker poll answered for scope ${res.scope}, which is not what this client connected for`);
+          return;
+        }
+        if (first) {
+          this.scopeId = res.scope;
+          this.scopeKey = `${this.host}|${res.scope}`;
+          for (const [id, fp] of Object.entries(this.trustedSeed)) {
+            const e = this.pins.data.scopes[this.scopeKey]?.members?.[id];
+            if (!e?.verified && !e?.expectedFingerprint) this.pins.trust(this.scopeKey, id, fp);
+          }
+          if (this.pins.isE2eRequired(this.scopeKey)) this.e2eReady = true;
+          this.httpReady = true;
+          first = false;
+          this.#onAuthenticated(res);
+        } else {
+          // Membership/e2e drift between polls: pin-check fresh records.
+          const list = this.roomId ? (Array.isArray(res.members) ? res.members : []) : (res.peer ? [res.peer] : []);
+          for (const item of list.slice(0, 256)) {
+            const m = sanitizeMember(item);
+            if (m && m.id !== this.identity.id) {
+              if (!this.roomId) this.peerId = m.id;
+              this.#observeMember(m);
+            }
+          }
+          if (res.e2eReady === true && !this.e2eReady) {
+            this.#onPresence(envelope("broker", this.identity.id, "presence", {}),
+              { event: "e2e_ready", members: res.members ?? (res.peer ? [res.peer] : []) });
+          }
+        }
+        this.backoffMs = 1000;
+        for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
+          this.#onMessage(JSON.stringify(envlp));
+        }
+      } catch (err) {
+        if (this.manuallyClosed) return;
+        this.emit("socketError", err);
+        if (first && (err.status === 403 || err.status === 404)) {
+          this._readyReject?.(err);
+          this.#emitError(err.code ?? "auth_failed", err.message);
+          return;
+        }
+        const delay = this.backoffMs;
+        this.backoffMs = Math.min(this.backoffMs * 2, 30000);
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
   }
 
   /** Best-effort send for acks/control frames racing a closing socket. */
@@ -1161,6 +1311,11 @@ export class RelayClient extends EventEmitter {
     try {
       payload.sig = signWithIdentity(this.identity, ackCanonical(this.identity.id, envlp.from, envlp.id));
     } catch { /* HMAC-only identity (dev): unsigned ack */ }
+    if (this.transport === "http") {
+      this.httpAcks.push(payload);
+      this.pollWake?.();
+      return;
+    }
     this.#sendBestEffort(envelope(this.identity.id, envlp.from, "ack", payload));
   }
 
