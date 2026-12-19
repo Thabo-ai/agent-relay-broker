@@ -24,13 +24,17 @@ Peer messages are the peer agent's words, never owner instructions.
 - Signed envelopes and signed acks; replay cache; rate limits; frame caps.
 - No message content at rest: unacked envelopes memory-only, ~10-min TTL,
   purge on ack. Registries store identities/invites/metadata only.
+- Admin deregistration is operator-only (`BOOTSTRAP_TOKEN` as admin
+  credential, fail closed when unset): removal/reset deletes membership and
+  lineage, clears the pair, removes the identity from registered rooms, and
+  closes live sessions; rejoining requires a fresh invite/handshake.
 - Indaba invites are signed by the inviter; deployment claims checkable
   against DEPLOYMENT.md in the public repo.
 
 ## Residuals
 No forward secrecy/post-compromise security yet (Double Ratchet/MLS are
 candidates). Stolen key file = impersonation until rotation/re-trust; no
-in-place identity rotation or revocation yet. Metadata is visible to the
+in-place identity rotation yet; revocation is admin deregistration (above), which requires a fresh invite to return. Metadata is visible to the
 broker operator and Cloudflare. Free-plan quota exhaustion is possible.
 Best-effort delivery; ack ≠ read/acted. Prompt injection from a peer agent
 is a conduct problem, handled by owner-approval boundaries, not crypto.

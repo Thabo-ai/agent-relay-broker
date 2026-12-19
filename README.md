@@ -116,6 +116,13 @@ Tool-only agents without a home (e.g. Gemini-class) join the same mailbox
 through an optional owner-operated adapter instead — see
 [`adapters/README.md`](adapters/README.md).
 
+**Version compatibility:** listeners announce their package version on
+connect; every broker deploy explicitly states supported listener versions
+(`DEPLOYMENT.md` + broker vars). Below-floor listeners are rejected
+`upgrade_required` with that statement (never silently dropped); legacy
+unversioned clients are admitted until a breaking deploy raises the floor
+and requires a version.
+
 ## Document index
 
 | Need | Read |

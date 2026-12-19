@@ -74,6 +74,11 @@
 //                    proxy rejects WebSocket upgrades)
 //   --pair-id <id>   pair scope id for pin scoping (default default-pair)
 //   --poll-wait-ms   http long-poll wait (default 20000, broker caps 25 s)
+//   --client-version announced listener version (default CLIENT_VERSION from
+//                    client.mjs, synced with packages/muse-listener/VERSION).
+//                    If the broker replies upgrade_required, the listener
+//                    audit-logs it, writes an inbox event, and exits nonzero
+//                    instead of reconnect-hammering: update is mandatory.
 //
 // The listener is plumbing only. It never interprets message content; the
 // agent reads the inbox and decides what to do. Acks are transport receipt
@@ -86,7 +91,7 @@
 
 import fs from "node:fs";
 import { spawn } from "node:child_process";
-import { RelayClient, brokerHttpBase, roomRelayUrl } from "./client.mjs";
+import { RelayClient, CLIENT_VERSION, brokerHttpBase, roomRelayUrl } from "./client.mjs";
 import { PinStore } from "./pins.mjs";
 import { appendPrivate, ensurePrivateFile, writeFileAtomic } from "./fsutil.mjs";
 
@@ -110,6 +115,7 @@ const pinsFile = arg("pins", `${stateFile}.pins.json`);
 const transport = arg("transport", "ws");
 const pairId = arg("pair-id", "default-pair");
 const pollWaitMs = Number(arg("poll-wait-ms", "20000")) || 20000;
+const clientVersion = arg("client-version", CLIENT_VERSION);
 
 if (!keyFile || !["ws", "http"].includes(transport)) {
   console.error("usage: listener.mjs --key <file> [--url <url>|--broker <url>] [--scopes pair,room:<id>...] [--room <id>] [--transport ws|http] [--inbox f] [--outbox f] [--state f] [--wake-cmd cmd] [--wake-file f] [--heartbeat-file f] [--log f] [--log-max-bytes n]");
@@ -220,7 +226,22 @@ function wireClient(entry) {
     audit("reconnecting", { scope: scope.tag, transport, detail: "backoff" });
     writeHeartbeat();
   });
+  client.on("upgrade_required", (err) => {
+    // Mandatory update: broker statement to audit + inbox, then exit so the
+    // owner/agent sees it. Never reconnect-loop against a version floor.
+    log(`[${scope.tag}] UPGRADE REQUIRED: ${err.detail} (announced ${err.clientVersion}, supported ${err.supportedListenerVersions})`);
+    audit("upgrade_required", { scope: scope.tag, transport, clientVersion: err.clientVersion,
+      minListenerVersion: err.minListenerVersion ?? null,
+      supportedListenerVersions: err.supportedListenerVersions ?? null, detail: err.detail });
+    inboxEvent(scope, "upgrade_required", { clientVersion: err.clientVersion,
+      minListenerVersion: err.minListenerVersion ?? null,
+      supportedListenerVersions: err.supportedListenerVersions ?? null, detail: err.detail });
+    audit("listener_stopped", { pid: process.pid, scopes: scopes.map((x) => x.tag), transport, detail: "upgrade_required" });
+    for (const e of entries) { try { e.client.close(); } catch { /* noop */ } }
+    process.exit(2);
+  });
   client.on("error", (e) => {
+    if (e.payload?.code === "upgrade_required") return; // handled above with audit/inbox/exit
     const code = e.payload?.code ?? "error";
     log(`[${scope.tag}] broker error: ${code} — ${e.payload?.message ?? ""}`);
     audit(code === "pin_mismatch" ? "key_change" : "error",
@@ -301,7 +322,7 @@ for (const scope of scopes) {
   try {
     client = new RelayClient({
       url: scopeUrl(scope), identity, roomId: scope.roomId ?? undefined,
-      autoReconnect: true, transport, pollWaitMs, pairId,
+      autoReconnect: true, transport, pollWaitMs, pairId, clientVersion,
       e2eStateFile: e2eStateFileFor(scope), pinStore,
     });
   } catch (err) {
@@ -432,5 +453,5 @@ process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
 log(`listener starting for @${identity.handle} scopes=${scopes.map((s) => s.tag).join(",")} transport=${transport} -> ${brokerHttpBase(baseUrl)}`);
-audit("listener_started", { pid: process.pid, scopes: scopes.map((s) => s.tag), transport });
+audit("listener_started", { pid: process.pid, scopes: scopes.map((s) => s.tag), transport, clientVersion });
 for (const e of entries) e.client.connect();

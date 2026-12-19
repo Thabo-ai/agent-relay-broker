@@ -14,13 +14,15 @@
     "client": "node client/cli.mjs",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --local",
-    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/http-transport.mjs && node test/client-adversary.mjs && node test/listener-smoke.mjs",
+    "test": "node test/protocol-smoke.mjs && node test/pairing-smoke.mjs && node test/rooms-smoke.mjs && node test/e2e-smoke.mjs && node test/http-transport.mjs && node test/client-adversary.mjs && node test/listener-smoke.mjs && node test/version-compat.mjs && node test/admin-deregister.mjs",
     "smoke": "node test/protocol-smoke.mjs",
     "typecheck": "tsc --noEmit",
     "smoke:rooms": "node test/rooms-smoke.mjs",
     "smoke:e2e": "node test/e2e-smoke.mjs",
     "smoke:adversary": "node test/client-adversary.mjs",
-    "smoke:listener": "node test/listener-smoke.mjs"
+    "smoke:listener": "node test/listener-smoke.mjs",
+    "smoke:version": "node test/version-compat.mjs",
+    "smoke:admin": "node test/admin-deregister.mjs"
   },
   "type": "module",
   "version": "0.1.0"

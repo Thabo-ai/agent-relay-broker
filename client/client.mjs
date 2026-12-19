@@ -49,6 +49,25 @@ import { acquireLock, writeFileAtomic } from "./fsutil.mjs";
 
 export { fingerprintIdentity, HPKE_SUITE, PinStore };
 
+/** Listener/client package version announced to the broker (source of truth:
+ * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
+ * versions below its MIN_LISTENER_VERSION with upgrade_required. */
+export const CLIENT_VERSION = "1.0.0";
+
+/** Typed broker rejection: this listener version is not supported. */
+export class UpgradeRequiredError extends Error {
+  constructor({ detail, clientVersion, minListenerVersion, supportedListenerVersions }) {
+    super(detail ?? "upgrade_required: update your listener package");
+    this.name = "UpgradeRequiredError";
+    this.code = "upgrade_required";
+    this.status = 426;
+    this.clientVersion = clientVersion;
+    this.minListenerVersion = minListenerVersion;
+    this.supportedListenerVersions = supportedListenerVersions;
+    this.detail = this.message;
+  }
+}
+
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ENV_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -280,7 +299,8 @@ async function apiCall(base, path, body, opts = {}) {
     // Broker errors are JSON {error, message}. A non-JSON body (e.g. a local
     // wrangler proxy 503 when workerd died) is surfaced verbatim so it is
     // never mistaken for a broker response.
-    const detail = json.message ?? (text.trim() ? `non-JSON response: ${text.trim().slice(0, 200)}` : "request failed");
+    if (json.error === "upgrade_required") throw new UpgradeRequiredError(json);
+    const detail = json.message ?? json.detail ?? (text.trim() ? `non-JSON response: ${text.trim().slice(0, 200)}` : "request failed");
     throw Object.assign(new Error(`${json.error ?? res.status}: ${detail}`), { code: json.error, status: res.status });
   }
   return json;
@@ -404,6 +424,21 @@ export function roomRemove(base, identity, roomId, target) {
   });
 }
 
+/**
+ * Admin deregistration (operator only): remove one network member, or reset
+ * all membership. Gated by BOOTSTRAP_TOKEN as the admin credential, read
+ * from opts.bootstrapToken or env — never a CLI argument, never logged.
+ * Clean slate: registry + lineage deleted, pair cleared if target is in it,
+ * target removed from every registered room, live sockets closed. A fresh
+ * invite/handshake is required to regain membership.
+ */
+export function adminRemoveMember(base, id, opts = {}) {
+  return apiCall(base, "/admin/members/remove", { id }, { ...opts, bootstrap: true });
+}
+export function adminResetMembers(base, opts = {}) {
+  return apiCall(base, "/admin/members/reset", {}, { ...opts, bootstrap: true });
+}
+
 /** GET /rooms/<id>/status -> { exists, roomId, memberCount, maxMembers, e2eReady } (no name, no member list). */
 export const roomStatus = (base, roomId) => apiCall(base, `/rooms/${roomId}/status`);
 
@@ -421,19 +456,20 @@ export function httpScope({ roomId = null, pairId = "default-pair" } = {}) {
   return roomId ? `room:${roomId}` : `pair:${pairId}`;
 }
 
-function httpAuthFields(base, identity, scopeOpts, action) {
+function httpAuthFields(base, identity, scopeOpts, action, clientVersion = CLIENT_VERSION) {
   const host = new URL(brokerHttpBase(base)).host;
   const timestamp = Date.now();
   return {
     id: identity.id, timestamp,
+    ...(clientVersion ? { clientVersion } : {}),
     signature: signWithIdentity(identity, `http:v1:${host}:${httpScope(scopeOpts)}:${action}:${identity.id}:${timestamp}`),
   };
 }
 
 /** POST one signed envelope via HTTP. Returns {ok, forId, seq?, duplicate?, acked?}. */
-export function httpSend(base, identity, scopeOpts, envelopeToSend) {
+export function httpSend(base, identity, scopeOpts, envelopeToSend, { clientVersion = CLIENT_VERSION } = {}) {
   const path = scopeOpts?.roomId ? `/rooms/${scopeOpts.roomId}/send` : "/pair/send";
-  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "send"), envelope: envelopeToSend });
+  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "send", clientVersion), envelope: envelopeToSend });
 }
 
 /**
@@ -442,9 +478,9 @@ export function httpSend(base, identity, scopeOpts, envelopeToSend) {
  * (members/peer, e2eReady) plus held `envelopes` for the caller. Polling
  * alone never purges; unacked envelopes return on the next poll.
  */
-export function httpPoll(base, identity, scopeOpts, { acks = [], waitMs = 0 } = {}) {
+export function httpPoll(base, identity, scopeOpts, { acks = [], waitMs = 0, clientVersion = CLIENT_VERSION } = {}) {
   const path = scopeOpts?.roomId ? `/rooms/${scopeOpts.roomId}/poll` : "/pair/poll";
-  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "poll"), acks, waitMs });
+  return apiCall(base, path, { ...httpAuthFields(base, identity, scopeOpts, "poll", clientVersion), acks, waitMs });
 }
 
 function envelope(from, to, type, payload, id = crypto.randomUUID()) {
@@ -504,6 +540,7 @@ export class RelayClient extends EventEmitter {
     transport = "ws",
     pollWaitMs = 20_000,
     pairId = "default-pair",
+    clientVersion = CLIENT_VERSION,
   }) {
     super();
     this.roomId = roomId ?? (/\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/relay/.exec(url)?.[1] ?? null);
@@ -521,6 +558,8 @@ export class RelayClient extends EventEmitter {
     this.transport = transport === "http" ? "http" : "ws";
     this.pollWaitMs = pollWaitMs;
     this.pairId = pairId;
+    this.clientVersion = clientVersion; // null = announce nothing (legacy)
+    this.upgradeRequired = null; // UpgradeRequiredError once broker rejects our version
     this.httpReady = false;
     this.httpOutbox = [];
     this.httpAcks = [];
@@ -909,7 +948,10 @@ export class RelayClient extends EventEmitter {
       void this.#pollLoop();
       return this.ready;
     }
-    const ws = new WebSocket(this.url, this.wsHeaders ? { headers: this.wsHeaders } : undefined);
+    const wsUrl = this.clientVersion
+      ? `${this.url}${this.url.includes("?") ? "&" : "?"}clientVersion=${encodeURIComponent(this.clientVersion)}`
+      : this.url;
+    const ws = new WebSocket(wsUrl, this.wsHeaders ? { headers: this.wsHeaders } : undefined);
     this.ws = ws;
     ws.on("open", () => this.emit("open"));
     ws.on("message", (data) => this.#onMessage(data.toString()));
@@ -917,7 +959,7 @@ export class RelayClient extends EventEmitter {
     ws.on("close", (code, reason) => {
       this.#stopPing();
       this.emit("close", { code, reason: reason?.toString() ?? "" });
-      if (!this.manuallyClosed && this.autoReconnect) {
+      if (!this.manuallyClosed && this.autoReconnect && !this.upgradeRequired) {
         const delay = this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, 30000);
         setTimeout(() => { if (!this.manuallyClosed) this.connect(); }, delay);
@@ -943,6 +985,27 @@ export class RelayClient extends EventEmitter {
     this.manuallyClosed = true;
     this.#stopPing();
     try { this.ws?.close(); } catch { /* noop */ }
+  }
+
+  /** Broker says our listener version is unsupported: surface typed, stop, never hammer. */
+  #onUpgradeRequired(err) {
+    const typed = err instanceof UpgradeRequiredError ? err : new UpgradeRequiredError(err ?? {});
+    if (!this.upgradeRequired) {
+      this.upgradeRequired = typed;
+      this.emit("upgrade_required", typed);
+      this.#emitError("upgrade_required", typed.detail);
+    }
+    this._readyReject?.(typed);
+    this.manuallyClosed = true;
+    this.httpReady = false;
+    this.pollWake?.();
+    this.#stopPing();
+    // WS: broker sends the error frame then closes 4426 — let its close land
+    // (local close would mask the code); force-close only if it never does.
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const ws = this.ws;
+      setTimeout(() => { try { ws.close(); } catch { /* noop */ } }, 2000).unref?.();
+    }
   }
 
   #stopPing() {
@@ -989,13 +1052,15 @@ export class RelayClient extends EventEmitter {
         const envlp = this.httpOutbox.shift();
         try {
           const res = await httpSend(brokerHttpBase(this.url), this.identity,
-            { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId }, envlp);
+            { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId }, envlp,
+            { clientVersion: this.clientVersion });
           if (res.seq !== undefined) {
             this.#handleFrame(JSON.stringify(envelope("broker", this.identity.id, "receipt",
               { event: "accepted", forId: envlp.id, seq: res.seq, ...(res.duplicate ? { duplicate: true } : {}) })));
           }
         } catch (err) {
-          this.#emitError(err.code ?? "http_send_failed", `http send failed: ${err.message}`, envlp.id);
+          if (err.code === "upgrade_required") this.#onUpgradeRequired(err);
+          else this.#emitError(err.code ?? "http_send_failed", `http send failed: ${err.message}`, envlp.id);
         }
       }
     } finally {
@@ -1017,7 +1082,7 @@ export class RelayClient extends EventEmitter {
         const wake = new Promise((r) => { this.pollWake = r; });
         const pollPromise = httpPoll(brokerHttpBase(this.url), this.identity,
           { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId },
-          { acks, waitMs: first ? 0 : this.pollWaitMs });
+          { acks, waitMs: first ? 0 : this.pollWaitMs, clientVersion: this.clientVersion });
         const res = await Promise.race([pollPromise, wake.then(() => null)]);
         if (this.manuallyClosed) return;
         if (res === null) continue; // woken to flush acks sooner; in-flight poll result is discarded (envelopes stay held)
@@ -1057,6 +1122,7 @@ export class RelayClient extends EventEmitter {
         }
       } catch (err) {
         if (this.manuallyClosed) return;
+        if (err.code === "upgrade_required") { this.#onUpgradeRequired(err); return; }
         this.emit("socketError", err);
         if (first && (err.status === 403 || err.status === 404)) {
           this._readyReject?.(err);
@@ -1158,6 +1224,15 @@ export class RelayClient extends EventEmitter {
       return;
     }
     if (envlp.type === "error") {
+      if (payload.code === "upgrade_required") {
+        this.#onUpgradeRequired(new UpgradeRequiredError({
+          detail: payload.detail ?? payload.message,
+          clientVersion: payload.clientVersion ?? this.clientVersion,
+          minListenerVersion: payload.minListenerVersion,
+          supportedListenerVersions: payload.supportedListenerVersions,
+        }));
+        return;
+      }
       this.emit("error", envlp);
       if (payload.code === "auth_failed" || payload.code === "config_error" || payload.code === "room_not_found") {
         this._readyReject?.(new Error(payload.message ?? payload.code));

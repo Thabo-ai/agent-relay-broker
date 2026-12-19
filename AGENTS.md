@@ -70,6 +70,8 @@ is an accepted residual.
 | `test/e2e-smoke.mjs` | E2E smoke test: RFC 9180 vector, padding, broker-blind, downgrade/tamper/transplant, late joiner, leaver, offline re-request, enckey rotation, room cap | Changing E2E behavior |
 | `test/http-transport.mjs` | HTTP polling smoke: WS↔HTTP room + pair, ack purge, stranger/forgery rejection, ciphertext-only hold |
 | `test/listener-smoke.mjs` | Listener smoke (:8792): multi-scope pair+room in one process, outbox routing, wake-file metadata, heartbeat, restart dedupe, http-transport listen | Changing listener behavior |
+| `test/admin-deregister.mjs` | Admin deregistration smoke (:8794): non-admin 403, remove one (registry/pair/room cleaned, tokenless create fails, invite rejoin restores), reset clears all |
+| `test/version-compat.mjs` | Version-compat smoke (:8793): below/at/above floor + legacy admission WS/HTTP, raised floor + REQUIRE=1 rejection, listener audit/inbox/exit on upgrade_required | Changing version policy |
 | `test/client-adversary.mjs` + `test/fakebroker.mjs` | Client-side adversary test: real client vs an in-process hostile fake broker (ephemeral ports, no wrangler): audience/scope refusal, pin mismatch, forged ack/enckey, replay, gaps, downgrade, malformed frames, lock/atomic writes | Changing client trust/validation |
 | `test/harness.mjs` | Shared smoke harness: start/stop local `wrangler dev`, stale-port refusal, server-exit tracking, verified teardown | Changing how smoke tests run their broker |
 | `wrangler.toml` | Worker name, DO bindings `PAIR`/`ROOM`/`REGISTRY`, migrations `v1`/`v2`/`v3`, default `[vars]` | New env vars, DO changes |
@@ -97,6 +99,21 @@ is an accepted residual.
 5. `DEBUG_STATE` is `"0"` in production; debug endpoint exposes counts/ids/payload-shape only.
 6. Never commit `*.key.json`, `*.e2e-state.json`, `.dev.vars`, or any private key/secret (including a real `BOOTSTRAP_TOKEN` value).
 7. Docs updated in the same change as behavior.
+8. **Broker deploy requires updating the supported-listener statement**
+   (`DEPLOYMENT.md` section + `MIN_LISTENER_VERSION` /
+   `SUPPORTED_LISTENER_VERSIONS` / `REQUIRE_LISTENER_VERSION` vars),
+   explicitly on every deploy even if unchanged. Below-floor announced
+   versions are rejected `upgrade_required` (WS 4426 / HTTP 426); legacy
+   unversioned clients are admitted until a breaking deploy raises the
+   floor and sets `REQUIRE_LISTENER_VERSION="1"`.
+9. **Deregistration is admin-only.** `POST /admin/members/remove|reset`
+   requires `BOOTSTRAP_TOKEN` as the admin credential and fails closed when
+   unset (unlike bootstrap create checks). Removal deletes registry
+   membership + lineage, clears the pair if a target is in it, removes the
+   target from every registered room (dissolve when empty, revoke their
+   outstanding invites), closes live sockets 4415. Afterwards a fresh
+   invite/handshake is required to regain membership. Token travels in
+   `x-bootstrap-token` header / env only — never CLI args, logs, or commits.
 
 ## Commands
 
@@ -104,7 +121,7 @@ is an accepted residual.
 |---|---|
 | `npm ci` / `npm install` | Install deps (`ws`, `wrangler`, `typescript`, workers-types) |
 | `npm run typecheck` | `tsc --noEmit`, `src/` only; must be clean |
-| `npm test` | Runs seven suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
+| `npm test` | Runs nine suites: `test/protocol-smoke.mjs` (:8787, temporarily rewrites `.dev.vars`), `test/pairing-smoke.mjs` (:8788), `test/rooms-smoke.mjs` (:8789), `test/e2e-smoke.mjs` (:8790), `test/http-transport.mjs` (:8791), `test/listener-smoke.mjs` (:8792), `test/version-compat.mjs` (:8793), `test/admin-deregister.mjs` (:8794), isolated storage, and `test/client-adversary.mjs` (no wrangler, ephemeral ports); all must print all checks passed, exit 0. Needs Node 22 |
 | `npm run dev` | `wrangler dev --local` on :8787; pair locally with `pair-create`/`pair-join --broker http://127.0.0.1:8787` (or a static `ALLOWLIST_JSON` in `.dev.vars`) |
 | `npm run deploy` | `wrangler deploy` to the logged-in Cloudflare account (**[HUMAN]** auth required) |
 | `node client/cli.mjs genkey --name <id> [--handle h] [--out f] [--force]` | Creates key file (0600; refuses to overwrite without `--force`) + prints fingerprint and signed allowlist entry |
@@ -116,6 +133,7 @@ is an accepted residual.
 | `node client/cli.mjs room-invite\|room-leave\|room-status --broker <url> --key <f> --room <id>` | Mint invite (member, signed) / leave / existence + member count |
 | `node client/cli.mjs enckey-register\|enckey-rotate --broker <url> --key <f> [--room <id>]` | Register/rotate encryption key (persists key file; fingerprint changes on rotate — peers re-confirm) |
 | `node client/cli.mjs trust --broker <url> --key <f> [--room <id>] --id <memberId> --fingerprint <fp>` / `pins` | Record out-of-band-verified fingerprint (adopts a pending changed key) / list pins. Pin mismatch is a hard error until trusted |
+| `BOOTSTRAP_TOKEN=<admin> node client/cli.mjs members-remove --broker <url> --id <memberId>` / `members-reset --broker <url>` | Admin-only deregistration / clean slate (token env-only); fresh invite required to rejoin |
 | `node client/cli.mjs room-remove --broker <url> --key <f> --room <id> --id <memberId>` | Creator-only removal (close 4414) |
 | `node client/cli.mjs room-rotate --broker <url> --key <f> --room <id>` | Rotate room sender key to a fresh epoch and distribute |
 | `node client/cli.mjs connect --config <json>` or `--key <f> --url <ws>` or `--broker <url> --room <id> --key <f>` [`--pins <f>`, `--allow-plaintext` dev only] | Runs a connector; type `@handle text` (pair) or `#roomId text` (room) |

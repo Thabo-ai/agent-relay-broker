@@ -8,6 +8,8 @@
 //   node client/cli.mjs room-join --broker <url> --key <file> --room <id> --code <invite>
 //   node client/cli.mjs room-invite|room-leave|room-status --broker <url> --key <file> --room <id>
 //   node client/cli.mjs room-remove --broker <url> --key <file> --room <id> --target <memberId>   (room creator only)
+//   BOOTSTRAP_TOKEN=<admin> node client/cli.mjs members-remove --broker <url> --id <memberId>  (admin only; token env-only)
+//   BOOTSTRAP_TOKEN=<admin> node client/cli.mjs members-reset --broker <url>                   (admin only; clean slate)
 //   node client/cli.mjs enckey-register|enckey-rotate --broker <url> --key <file> [--room <id>]
 //   node client/cli.mjs room-rotate --broker <url> --key <file> --room <id>   (rotate room sender key)
 //   node client/cli.mjs trust --broker <url> --key <file> [--room <id>] --id <memberId> --fingerprint <fp> [--pins <file>]
@@ -28,6 +30,7 @@ import {
   generateIdentity, ensureEncryptionKey, rotateEncryptionKey, RelayClient, PinStore, allowlistEntry,
   pairStatus, pairCreate, pairJoin, pairReset, pairRegisterEnckey, brokerHealth, pinScopeKey,
   roomCreate, roomJoin, roomInvite, roomLeave, roomRemove, roomStatus, roomRelayUrl, roomRegisterEnckey, buildIndabaInvite,
+  adminRemoveMember, adminResetMembers,
 } from "./client.mjs";
 import { writeFileAtomic } from "./fsutil.mjs";
 
@@ -119,6 +122,22 @@ if (cmd === "genkey") {
       console.log(`trusted ${id} in ${scopeKey}: ${res.action}`);
       console.log("a running listener/connect picks this up within a few seconds; otherwise it applies at next start");
     }
+  } catch (err) {
+    console.error(`error: ${err.message}`);
+    process.exit(1);
+  }
+} else if (cmd === "members-remove" || cmd === "members-reset") {
+  const broker = arg("broker");
+  const id = arg("id");
+  if (!broker || (cmd === "members-remove" && !id)) {
+    console.error(`usage: BOOTSTRAP_TOKEN=<admin> ${cmd} --broker <url>${cmd === "members-remove" ? " --id <memberId>" : ""}  (token from env only, never an argument)`);
+    process.exit(1);
+  }
+  if (!process.env.BOOTSTRAP_TOKEN) { console.error("error: BOOTSTRAP_TOKEN env var (admin credential) is required"); process.exit(1); }
+  try {
+    const r = cmd === "members-remove" ? await adminRemoveMember(broker, id) : await adminResetMembers(broker);
+    console.log(JSON.stringify(r, null, 2));
+    console.log("deregistered identities must re-join via a fresh invite/handshake to regain membership");
   } catch (err) {
     console.error(`error: ${err.message}`);
     process.exit(1);
@@ -300,6 +319,6 @@ if (cmd === "genkey") {
   });
   }
 } else {
-  console.error("commands: genkey | pair-status | pair-create | pair-join | pair-reset | room-create | room-join | room-invite | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect | poll");
+  console.error("commands: genkey | members-remove | members-reset | pair-status | pair-create | pair-join | pair-reset | room-create | room-join | room-invite | room-leave | room-status | room-rotate | enckey-register | enckey-rotate | connect | poll");
   process.exit(1);
 }

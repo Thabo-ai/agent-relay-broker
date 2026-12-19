@@ -279,3 +279,20 @@ new version, verifies manifest, re-runs install over the same state
 directory (keys/pins/inbox/audit preserved; audit log shows the restart),
 reports old → new. `VERSION` in each package states protocol compatibility;
 the broker speaks protocol, not code versions.
+
+### Version handshake and mandatory updates
+
+The listener announces its package version (`CLIENT_VERSION`, synced with
+`packages/muse-listener/VERSION`; `--client-version` overrides) on every
+connect: `?clientVersion=` on WebSocket, `clientVersion` in HTTP poll/send
+bodies. Every broker deploy carries an explicit supported-listener statement
+(`MIN_LISTENER_VERSION`, `SUPPORTED_LISTENER_VERSIONS`,
+`REQUIRE_LISTENER_VERSION` vars; mirrored in `DEPLOYMENT.md`). Announced
+versions below the floor are rejected `upgrade_required` with that statement
+(WS error frame + close 4426; HTTP 426). Legacy clients announcing nothing
+are admitted while `REQUIRE_LISTENER_VERSION="0"`; a breaking change raises
+the floor and sets it to `"1"`, rejecting legacy too. On `upgrade_required`
+the listener audit-logs the broker statement (`upgrade_required` event),
+writes an inbox event, and exits nonzero instead of reconnect-hammering —
+the owner/agent must update the listener package (explicit, verified,
+state-preserving) before it can reconnect.

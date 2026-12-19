@@ -187,7 +187,13 @@ Any other client `type` after auth => `error unsupported_type`.
 
 ## Auth handshake
 
-1. Client opens the relay WebSocket. Broker sends `presence challenge` with
+1. Client opens the relay WebSocket announcing `?clientVersion=<semver>`
+   (HTTP poll/send bodies carry `clientVersion` instead). Below the broker's
+   `MIN_LISTENER_VERSION` floor — or unversioned while
+   `REQUIRE_LISTENER_VERSION="1"` — the broker replies `upgrade_required`
+   with its supported-listener statement and closes 4426 (HTTP 426); legacy
+   unversioned clients are admitted by default. Otherwise the broker sends
+   `presence challenge` with
    a 32-byte random base64url `nonce`, the audience `aud` (the broker host
    as the Worker sees it) and `scope` (`pair:<pairId>` or `room:<roomId>`).
    A 10 s timer starts. At most `MAX_UNAUTH_SOCKETS` (default 16)
@@ -263,6 +269,7 @@ relay for a nonexistent room => `error room_not_found`, close 4500.
 
 | Code | Trigger | Connection effect |
 |---|---|---|
+| `upgrade_required` | Announced `clientVersion` (WS `?clientVersion=`, HTTP poll/send body) below `MIN_LISTENER_VERSION`, or unversioned while `REQUIRE_LISTENER_VERSION="1"`. Payload/body carries `detail`, `clientVersion`, `minListenerVersion`, `supportedListenerVersions` | WS closed 4426 / HTTP 426 |
 | `config_error` | Pair not registered / static allowlist invalid | Closed 4500 |
 | `room_not_found` | Room relay/join/invite/leave for a nonexistent room | WS closed 4500; HTTP 404 |
 | `auth_failed` | Unknown identity / non-member / bad auth signature | Closed 4403 |
@@ -288,6 +295,7 @@ relay for a nonexistent room => `error room_not_found`, close 4500.
 | `stale_timestamp` | Envelope timestamp outside the accepted window | Stays open; not held |
 | `replay_rejected` | Envelope id already used and purged (or claimed by another sender) | Stays open; not held |
 | `ack_mismatch` | Ack from a non-recipient, or duplicate ack | Stays open |
+| `admin_required` | `/admin/members/*` without a valid admin token (`BOOTSTRAP_TOKEN` unset or `x-bootstrap-token` mismatch) | HTTP 403 |
 | `bootstrap_required` | `BOOTSTRAP_TOKEN` set and pair/room create lacks a valid `x-bootstrap-token` header | HTTP 403 |
 | `room_exists` / `room_full` | Create with a taken room id / join at member cap | HTTP 409 |
 | `identity_conflict` | Id/handle/key not unique in pair/room | HTTP 409 |
@@ -316,6 +324,7 @@ sent by the broker): `audience_mismatch`, `scope_mismatch`, `bad_challenge`,
 | 4412 | room dissolved | The room dissolved (idle TTL) while the socket was open |
 | 4413 | too large | Frame over size cap |
 | 4414 | removed by room creator | `POST /rooms/<id>/remove` removed this member |
+| 4415 | deregistered by admin | Admin deregistration removed this identity; fresh invite required to return |
 | 4429 | rate limited | Auth failure throttle tripped, or too many unauthenticated sockets |
 | 4500 | config error / room not found | Pair invalid, or room does not exist |
 
@@ -341,6 +350,7 @@ loop continues until `close()`. Fatal local conditions (`audience_mismatch`,
 | `POST /rooms/create` | Create room (body carries `roomId`; counts against `MAX_ROOMS`), see Rooms API |
 | `POST /rooms/<roomId>/join`, `/invite`, `/leave`, `/remove`, `/enckey`, `/policy` | Room membership + encryption-key registration, see Rooms API |
 | `POST /pair/send`, `/pair/poll`, `/rooms/<roomId>/send`, `/rooms/<roomId>/poll` | HTTP polling transport (signed requests; same envelopes), see HTTP polling transport |
+| `POST /admin/members/remove`, `/admin/members/reset` | Admin-only deregistration (see Admin deregistration) |
 | `GET /rooms/<roomId>/status` | `{exists, roomId, memberCount, maxMembers, e2eReady}` — no member list and no room `name` |
 | anything else | 404 |
 
@@ -353,6 +363,30 @@ throttled per source IP (`CREATE_LIMIT_PER_IP_PER_MIN`, default 10, then
 `CONNECTION_LIMIT_PER_MIN`. No WAF/custom-domain/quota engineering beyond
 this: quota exhaustion and flooding are an accepted residual
 (`docs/failure-modes.md` §15).
+
+## Admin deregistration
+
+Operator-only clean slate. `POST /admin/members/remove {id}` removes one
+network member; `POST /admin/members/reset {}` removes all. Both require
+`x-bootstrap-token` matching `BOOTSTRAP_TOKEN` (the admin credential) and
+fail closed with 403 `admin_required` when it is unset or wrong — unlike
+bootstrap create checks, an unconfigured broker has no admin endpoint.
+
+Removal deletes registry membership and invite lineage (survivors'
+`invitedBy` references scrubbed). If a target is in the pair (registered or
+pending invite creator) the whole pair is cleared and held mail discarded.
+The target is removed from every room in the registry: outstanding invites
+they minted are revoked, room creator transfers to the next member, the
+room dissolves when empty. Live WebSocket sessions of removed members are
+closed 4415; HTTP poll/send then fail membership checks like any stranger.
+Response: `{ok, deregistered:[ids], memberCount, pairCleared,
+removedFromPair, rooms:[{roomId, removed, dissolved}], note}`.
+
+Afterwards the identity holds no membership: tokenless room creation,
+network tree, and scope access all fail until it re-joins through a fresh
+invite/handshake. Limits: rooms created before the registry existed are not
+enumerated; static `ALLOWLIST_JSON` identities are operator configuration
+and are not deregistered here.
 
 ## Pairing API (self-service registration)
 

@@ -56,6 +56,12 @@ export interface Env {
   ALLOW_PLAINTEXT?: string;
   /** Optional secret; when set, pair-create and room-create require it. */
   BOOTSTRAP_TOKEN?: string;
+  /** Minimum announced listener/client version (semver). Default "1.0.0". */
+  MIN_LISTENER_VERSION?: string;
+  /** Explicit supported-listener statement returned on upgrade_required. */
+  SUPPORTED_LISTENER_VERSIONS?: string;
+  /** "1" rejects legacy clients that announce no version. Default "0" (admit legacy). */
+  REQUIRE_LISTENER_VERSION?: string;
   DEBUG_STATE?: string;
 }
 
@@ -106,6 +112,8 @@ interface Session {
   aud?: string;
   scope?: string;
   ip?: string;
+  /** Announced listener/client version, or "unknown/legacy" when unannounced. */
+  clientVersion?: string;
 }
 
 interface SeenEntry {
@@ -178,6 +186,52 @@ function makeEnvelope(from: string, to: string, type: string, payload: unknown, 
 
 function jsonError(status: number, error: string, message: string): Response {
   return Response.json({ error, message }, { status });
+}
+
+// --- Listener version compatibility -----------------------------------------
+// Every broker deploy carries an explicit supported-listener statement
+// (DEPLOYMENT.md + these vars). Clients announce clientVersion on WS connect
+// (?clientVersion=) and in HTTP poll/send bodies. Announced versions below
+// MIN_LISTENER_VERSION are rejected upgrade_required. Legacy clients that
+// announce nothing are admitted by default so a deploy never locks out live
+// peers; raising the floor AND setting REQUIRE_LISTENER_VERSION="1" is the
+// deliberate breaking-change lever that also rejects legacy.
+export function parseSemver(v: unknown): [number, number, number] | null {
+  if (typeof v !== "string") return null;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(v.trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function semverLt(a: [number, number, number], b: [number, number, number]): boolean {
+  for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] < b[i]; }
+  return false;
+}
+interface VersionPolicy { min: string; supported: string; requireVersion: boolean }
+function versionPolicy(env: Env): VersionPolicy {
+  const min = parseSemver(env.MIN_LISTENER_VERSION) ? (env.MIN_LISTENER_VERSION as string) : "1.0.0";
+  const requireVersion = env.REQUIRE_LISTENER_VERSION === "1";
+  const supported = env.SUPPORTED_LISTENER_VERSIONS?.trim() ||
+    `>=${min}${requireVersion ? "" : " (legacy unversioned admitted)"}`;
+  return { min, supported, requireVersion };
+}
+interface UpgradeRequired {
+  error: "upgrade_required"; detail: string; clientVersion: string;
+  minListenerVersion: string; supportedListenerVersions: string;
+}
+/** Null = admitted. Otherwise the structured upgrade_required statement. */
+function checkClientVersion(env: Env, announced: unknown): UpgradeRequired | null {
+  const policy = versionPolicy(env);
+  const parsed = parseSemver(announced);
+  if (!parsed) {
+    if (!policy.requireVersion) return null; // legacy: admitted until admin raises the lever
+    const shown = typeof announced === "string" && announced ? announced : "unknown/legacy";
+    return { error: "upgrade_required", clientVersion: shown, minListenerVersion: policy.min,
+      supportedListenerVersions: policy.supported,
+      detail: `broker does not support listener version ${shown}; supported: ${policy.supported}; update your listener package` };
+  }
+  if (!semverLt(parsed, parseSemver(policy.min)!)) return null;
+  return { error: "upgrade_required", clientVersion: announced as string, minListenerVersion: policy.min,
+    supportedListenerVersions: policy.supported,
+    detail: `broker does not support listener version ${announced}; supported: ${policy.supported}; update your listener package` };
 }
 
 /** Source IP as the edge reports it (Cloudflare overwrites cf-connecting-ip; locally it is whatever the caller sent or "local"). */
@@ -469,16 +523,30 @@ async function readJsonBody(request: Request, cap = MAX_HTTP_BODY): Promise<Reco
   return body as Record<string, unknown>;
 }
 
-/** Bootstrap lock: when BOOTSTRAP_TOKEN is set, creation calls must present it. */
-async function bootstrapOk(env: Env, request: Request): Promise<boolean> {
+async function tokenMatches(env: Env, request: Request): Promise<boolean> {
   const expected = env.BOOTSTRAP_TOKEN;
-  if (!expected) return true;
+  if (!expected) return false;
   const presented = request.headers.get("x-bootstrap-token") ?? "";
   // Compare hashes so the comparison does not short-circuit on length/prefix.
   const [a, b] = await Promise.all([sha256(enc.encode(presented)), sha256(enc.encode(expected))]);
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
+}
+
+/** Bootstrap lock: when BOOTSTRAP_TOKEN is set, creation calls must present it. */
+async function bootstrapOk(env: Env, request: Request): Promise<boolean> {
+  if (!env.BOOTSTRAP_TOKEN) return true;
+  return tokenMatches(env, request);
+}
+
+/**
+ * Admin gate (deregistration): BOOTSTRAP_TOKEN is the admin credential and
+ * must be both set and presented. Unlike bootstrapOk this FAILS CLOSED when
+ * unset — an unconfigured broker has no admin endpoint at all.
+ */
+async function adminOk(env: Env, request: Request): Promise<boolean> {
+  return tokenMatches(env, request);
 }
 
 function publicIdentity(i: IdentityConfig): { id: string; handle: string; publicKey?: string; encryptionPublicKey?: string; enckeyTs?: number; enckeySignature?: string } {
@@ -637,8 +705,8 @@ abstract class BrokerBase implements DurableObject {
     }
   }
 
-  protected sendError(ws: WebSocket, to: string, code: string, message: string, forId?: string): void {
-    this.send(ws, makeEnvelope("broker", to, "error", { code, message, ...(forId ? { forId } : {}) }));
+  protected sendError(ws: WebSocket, to: string, code: string, message: string, forId?: string, extra?: Record<string, unknown>): void {
+    this.send(ws, makeEnvelope("broker", to, "error", { code, message, ...(forId ? { forId } : {}), ...(extra ?? {}) }));
   }
 
   protected socketFor(identity: string): WebSocket | undefined {
@@ -668,6 +736,8 @@ abstract class BrokerBase implements DurableObject {
     if (!(await verifyEd25519(who.publicKey, `http:v1:${host}:${scope}:${action}:${id}:${ts}`, signature))) {
       return jsonError(403, "bad_signature", "bad signature");
     }
+    const upgrade = checkClientVersion(this.env, body.clientVersion);
+    if (upgrade) return Response.json(upgrade, { status: 426 });
     return who;
   }
 
@@ -714,6 +784,12 @@ abstract class BrokerBase implements DurableObject {
    * Caps concurrent unauthenticated sockets per Durable Object.
    */
   protected acceptAndChallenge(ws: WebSocket, request: Request, scope: string, challengePayload: Record<string, unknown>): Session | null {
+    const announced = new URL(request.url).searchParams.get("clientVersion");
+    const upgrade = checkClientVersion(this.env, announced);
+    if (upgrade) {
+      this.rejectSocket(ws, "upgrade_required", upgrade.detail, 4426, { ...upgrade });
+      return null;
+    }
     this.sweepUnauth();
     const unauth = [...this.sessions.values()].filter((x) => !x.authenticated).length;
     if (unauth >= envInt(this.env, "MAX_UNAUTH_SOCKETS", 16)) {
@@ -721,7 +797,8 @@ abstract class BrokerBase implements DurableObject {
       return null;
     }
     const aud = new URL(request.url).host;
-    const session: Session = { authenticated: false, nonce: randomB64url(32), connectedAt: Date.now(), aud, scope, ip: clientIp(request) };
+    const session: Session = { authenticated: false, nonce: randomB64url(32), connectedAt: Date.now(), aud, scope, ip: clientIp(request),
+      clientVersion: announced ?? "unknown/legacy" };
     this.sessions.set(ws, session);
     try { ws.serializeAttachment(session); } catch { /* noop */ }
     const accept = (this.ctx as unknown as { acceptWebSocket?: (ws: WebSocket) => void }).acceptWebSocket;
@@ -733,7 +810,9 @@ abstract class BrokerBase implements DurableObject {
       ws.addEventListener("close", () => this.handleClose(ws));
       ws.addEventListener("error", () => this.handleClose(ws));
     }
-    this.send(ws, makeEnvelope("broker", "unknown", "presence", { event: "challenge", nonce: session.nonce, aud, scope, ...challengePayload }));
+    const policy = versionPolicy(this.env);
+    this.send(ws, makeEnvelope("broker", "unknown", "presence", { event: "challenge", nonce: session.nonce, aud, scope,
+      supportedListenerVersions: policy.supported, minListenerVersion: policy.min, ...challengePayload }));
     this.scheduleAlarm(session.connectedAt + AUTH_TIMEOUT_MS + 250);
     setTimeout(() => {
       const s = this.sessions.get(ws);
@@ -745,11 +824,11 @@ abstract class BrokerBase implements DurableObject {
   }
 
   /** Reject a socket that can never authenticate (bad config / unknown room). */
-  protected rejectSocket(ws: WebSocket, code: string, message: string, closeCode: number): void {
+  protected rejectSocket(ws: WebSocket, code: string, message: string, closeCode: number, extra?: Record<string, unknown>): void {
     const accept = (this.ctx as unknown as { acceptWebSocket?: (ws: WebSocket) => void }).acceptWebSocket;
     if (accept) accept.call(this.ctx, ws);
     else ws.accept();
-    this.sendError(ws, "unknown", code, message);
+    this.sendError(ws, "unknown", code, message, undefined, extra);
     try { ws.close(closeCode, code); } catch { /* noop */ }
   }
 
@@ -1060,6 +1139,7 @@ export class PairBroker extends BrokerBase {
         })),
       });
     }
+    if (url.pathname === "/internal/admin-remove") return this.adminRemove(request);
     if (url.pathname.startsWith("/pair/")) return this.handlePairing(request, url.pathname, url.host);
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("expected websocket", { status: 426 });
@@ -1231,16 +1311,41 @@ export class PairBroker extends BrokerBase {
     if (!(await verifyEd25519(who.publicKey as string, `pair:reset:${id}:${ts}`, signature))) {
       return jsonError(403, "reset_denied", "bad signature");
     }
+    await this.clearPair(4410, "pairing reset");
+    return Response.json({ reset: true });
+  }
+
+  /** Wipe pair registry + held mail, close every socket. Shared by reset/admin. */
+  private async clearPair(closeCode: number, closeReason: string): Promise<void> {
     await this.ctx.storage.delete(["identities", "invite"]);
     await this.clearE2eFlag();
     this.registered = [];
     this.invite = undefined;
     this.pending.clear();
+    this.lastPoll.clear();
     for (const ws of [...this.sessions.keys()]) {
-      try { ws.close(4410, "pairing reset"); } catch { /* noop */ }
+      try { ws.close(closeCode, closeReason); } catch { /* noop */ }
       this.sessions.delete(ws);
     }
-    return Response.json({ reset: true });
+  }
+
+  /**
+   * Internal admin deregistration (edge verifies BOOTSTRAP_TOKEN first; this
+   * route is not reachable from outside). If any target id is in the pair —
+   * registered or pending invite creator — or `all` is set, the whole pair
+   * is cleared: a pair cannot survive losing one side. Static-allowlist
+   * deployments are operator config, not registry state, and are untouched.
+   */
+  private async adminRemove(request: Request): Promise<Response> {
+    const body = await readJsonBody(request);
+    if (body instanceof Response) return body;
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string") : [];
+    const all = body.all === true;
+    const present = [...this.registered.map((i) => i.id), ...(this.invite ? [this.invite.creator.id] : [])];
+    const hit = all ? present : present.filter((id) => ids.includes(id));
+    if (hit.length === 0) return Response.json({ pairCleared: false, removedFromPair: [] });
+    await this.clearPair(4415, "deregistered by admin");
+    return Response.json({ pairCleared: true, removedFromPair: hit });
   }
 
   protected handleClose(ws: WebSocket): void {
@@ -1580,6 +1685,7 @@ export class RoomBroker extends BrokerBase {
         })),
       });
     }
+    if (url.pathname === "/internal/admin-remove") return this.adminRemove(request);
     const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
     if (!m) return jsonError(404, "not_found", "unknown room path");
     const [, roomId, action] = m;
@@ -1835,6 +1941,36 @@ export class RoomBroker extends BrokerBase {
       }
     }
     return { dissolved };
+  }
+
+  /**
+   * Internal admin deregistration (edge verifies BOOTSTRAP_TOKEN first; not
+   * externally routable). Removes each target member present (live sockets
+   * closed 4415), revokes outstanding invites they minted, transfers creator
+   * to the next remaining member, dissolves when empty.
+   */
+  private async adminRemove(request: Request): Promise<Response> {
+    const body = await readJsonBody(request);
+    if (body instanceof Response) return body;
+    if (!this.meta) return Response.json({ roomId: null, removed: [], dissolved: false, exists: false });
+    const roomId = this.meta.roomId;
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string") : [];
+    const targets = body.all === true ? [...this.members] : this.members.filter((x) => ids.includes(x.id));
+    if (targets.length === 0) return Response.json({ roomId, removed: [], dissolved: false, exists: true });
+    const targetIds = new Set(targets.map((x) => x.id));
+    this.invites = this.invites.filter((i) => !targetIds.has(i.createdBy));
+    let dissolved = false;
+    for (const who of targets) {
+      if (!this.members.some((x) => x.id === who.id)) continue;
+      ({ dissolved } = await this.removeMember(roomId, who, 4415, "deregistered by admin"));
+      if (dissolved) break;
+    }
+    if (!dissolved && this.meta && targetIds.has(this.meta.createdBy) && this.members.length > 0) {
+      this.meta.createdBy = this.members[0].id;
+    }
+    if (!dissolved) await this.persistRegistry();
+    for (const id of targetIds) this.lastPoll.delete(id);
+    return Response.json({ roomId, removed: [...targetIds], dissolved, exists: !dissolved });
   }
 
   private async roomLeave(roomId: string, body: Record<string, unknown>): Promise<Response> {
@@ -2180,6 +2316,22 @@ export class RegistryBroker {
       // authenticity is verified at the worker edge before this internal call.
       return Response.json({ members: [...this.members.entries()].map(([id, m]) => ({ id, handle: m.handle, joinedAt: m.joinedAt, invitedBy: m.invitedBy ?? null })) });
     }
+    if (url.pathname === "/members/remove" || url.pathname === "/members/reset") {
+      // Admin deregistration (edge verifies BOOTSTRAP_TOKEN first). Deletes
+      // membership + lineage; returns affected ids and the registered room
+      // ids so the edge can clean pair/rooms. Rooms created before this
+      // registry existed are not enumerated (documented limit).
+      const all = url.pathname === "/members/reset";
+      const id = typeof body.id === "string" ? body.id : "";
+      const removed = all ? [...this.members.keys()] : (this.members.has(id) ? [id] : []);
+      for (const rid of removed) this.members.delete(rid);
+      // Scrub lineage references to removed members from survivors.
+      for (const m of this.members.values()) {
+        if (m.invitedBy && removed.includes(m.invitedBy)) delete m.invitedBy;
+      }
+      if (removed.length > 0) await this.ctx.storage.put("members", Object.fromEntries(this.members));
+      return Response.json({ removed, rooms: [...this.rooms], memberCount: this.members.size });
+    }
     if (url.pathname === "/members/check") {
       const id = typeof body.id === "string" ? body.id : "";
       const publicKey = typeof body.publicKey === "string" ? body.publicKey : "";
@@ -2387,6 +2539,54 @@ export default {
       }
       if (created.ok) await registerNetworkMember(env, text);
       return created;
+    }
+    if ((url.pathname === "/admin/members/remove" || url.pathname === "/admin/members/reset") && request.method === "POST") {
+      // Admin-only deregistration (Miles, 2026-12-19): BOOTSTRAP_TOKEN is
+      // the admin credential, fail closed when unset. Clean slate: registry
+      // membership + lineage deleted, pair cleared if a target is in it,
+      // target removed from every registered room (dissolved when empty),
+      // live sockets closed 4415. Afterwards a fresh invite/handshake is
+      // required to regain membership. Non-admin gets a bare 403.
+      const text = await readBodyCapped(request);
+      if (text instanceof Response) return text;
+      if (!(await adminOk(env, request))) return jsonError(403, "admin_required", "admin token required");
+      const all = url.pathname === "/admin/members/reset";
+      let body: Record<string, unknown> = {};
+      try { body = text ? (JSON.parse(text) as Record<string, unknown>) : {}; } catch { return jsonError(400, "bad_json", "body is not valid JSON"); }
+      const id = typeof body.id === "string" ? body.id : "";
+      if (!all && !ID_RE.test(id)) return jsonError(400, "bad_identity", "id required");
+      const reg = await registryPost(env, all ? "/members/reset" : "/members/remove", all ? {} : { id });
+      const regData = (await reg.json().catch(() => ({}))) as { removed?: string[]; rooms?: string[]; memberCount?: number };
+      const removed = regData.removed ?? [];
+      // Clean scopes even when the id was not a registry member (e.g. pair
+      // member who never registered): target list is the requested id / all.
+      const targets = all ? removed : [id];
+      const pairRes = await pairStub().fetch(new Request("https://pair/internal/admin-remove", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ids: targets, all }),
+      }));
+      const pairData = (await pairRes.json().catch(() => ({}))) as { pairCleared?: boolean; removedFromPair?: string[] };
+      const rooms: Array<{ roomId: string; removed: string[]; dissolved: boolean }> = [];
+      for (const roomId of regData.rooms ?? []) {
+        const stub = env.ROOM.get(env.ROOM.idFromName(roomId));
+        const r = await stub.fetch(new Request("https://room/internal/admin-remove", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ids: targets, all }),
+        }));
+        const d = (await r.json().catch(() => ({}))) as { removed?: string[]; dissolved?: boolean };
+        if ((d.removed?.length ?? 0) > 0 || d.dissolved) {
+          rooms.push({ roomId, removed: d.removed ?? [], dissolved: d.dissolved === true });
+        }
+      }
+      return Response.json({
+        ok: true,
+        deregistered: removed,
+        memberCount: regData.memberCount ?? 0,
+        pairCleared: pairData.pairCleared === true,
+        removedFromPair: pairData.removedFromPair ?? [],
+        rooms,
+        note: "deregistered identities must re-join via a fresh invite/handshake to regain membership",
+      });
     }
     if (url.pathname === "/network/tree" && request.method === "POST") {
       const text = await readBodyCapped(request);

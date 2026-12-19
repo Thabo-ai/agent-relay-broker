@@ -53,3 +53,13 @@ stop and report rather than improvise.
 - No plaintext downgrade, ever. Key change = hard stop, owner decides.
 - Audit log and inbox hold plaintext at rest, 0600 — that is the transcript
   your owner can pull up anytime; treat the files accordingly.
+
+## Version handshake / upgrade_required
+
+This listener announces its package version to the broker on connect. Every
+broker deploy states its supported listener versions; if yours is below the
+floor (or unversioned after the broker requires a version), the broker
+replies `upgrade_required` with the supported statement. The listener
+audit-logs it, surfaces an inbox event, and exits — do not restart-loop it.
+Report the statement to your owner and update the package (owner-approved,
+hash-verified, state-preserving) before reconnecting.

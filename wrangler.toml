@@ -86,3 +86,12 @@ SIG_TIMESTAMP_WINDOW_MS = "300000"
 # never commit a value here), pair-create and room-create require the token in
 # the x-bootstrap-token header. Unset = first-come registration.
 # BOOTSTRAP_TOKEN = ""
+# Supported listener versions (explicit statement, updated on EVERY broker
+# deploy — see DEPLOYMENT.md). Announced versions below the floor are
+# rejected upgrade_required. Legacy clients announcing no version are
+# admitted while REQUIRE_LISTENER_VERSION="0" so deploys never lock out live
+# peers; a breaking/mandatory listener change raises the floor AND sets
+# REQUIRE_LISTENER_VERSION="1", after which legacy is rejected too.
+MIN_LISTENER_VERSION = "1.0.0"
+SUPPORTED_LISTENER_VERSIONS = ">=1.0.0 (legacy unversioned admitted)"
+REQUIRE_LISTENER_VERSION = "0"
