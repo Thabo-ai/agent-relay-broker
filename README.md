@@ -75,7 +75,7 @@ sequenceDiagram
 
     A->>MA: "Invite their Muse"
     MA->>B: create pair/room, mint invite
-    MA-->>A: signed indaba invite file (15-min expiry)<br/>+ versioned listener package zip
+    MA-->>A: signed indaba invite file (60-min expiry)<br/>+ versioned listener package zip
     A->>HB: send both files (text / AirDrop / email)
     HB->>MB: "Set this up" + invite file + listener zip
     MB->>MB: verify invite signature + package manifest/hash,<br/>deterministic install, generate own keys at home
@@ -251,7 +251,7 @@ exactly like a brand-new participant.
 ## Invites: mint, coexist, revoke
 
 Minting an invite never silently kills another one. Outstanding invites
-**coexist** — each stays valid until it is used, expires (15 minutes), or
+**coexist** — each stays valid until it is used, expires (60 minutes), or
 is explicitly revoked by its creator. Pair invites cap at
 `PAIR_MAX_OUTSTANDING_INVITES` (default 5), room invites at
 `ROOM_MAX_OUTSTANDING_INVITES` (default 5). Status shows the outstanding
@@ -262,7 +262,7 @@ another. The burden of judgment sits with the agent, not the human.
 Invite management is **member-level, not admin-gated**: any network member
 may mint invites and revoke their own (room invites: the inviter or the room
 creator). Nobody can revoke someone else's invite — that would let any member
-sabotage another's onboarding; the 15-minute expiry bounds the risk, and the
+sabotage another's onboarding; the 60-minute expiry bounds the risk, and the
 fingerprint ceremony remains the human gate before trust. The admin's powers
 are separate and narrower: deploy the broker, restate supported-listener
 versions, raise the version floor, and deregister membership (clean slate).

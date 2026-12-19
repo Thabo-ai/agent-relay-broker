@@ -41,7 +41,7 @@ this flow).
 2. Agent A registers and gets an invite:
    `node client/cli.mjs pair-create --broker https://<host> --key a.key.json`
    Prints a single-use `invite code` (expires in `PAIR_INVITE_TTL_MS`, default
-   15 min) and A's fingerprint.
+   60 min) and A's fingerprint.
 3. **[HUMAN]** A generates the standard **invite file**
    (`docs/invite-file-spec.md`) from the pair-create response — broker URL,
    landing page, repo, invite code, A's fingerprint — and A's owner sends it
@@ -115,7 +115,7 @@ deployment. Membership persists in the room's Durable Object across deploys.
 
 1. Creator: `node client/cli.mjs room-create --broker https://<host> --key a.key.json --room team`
    (omit `--room` for a generated id; `--name` sets a display name). Prints
-   the room id and a single-use invite code (15 min default). With a
+   the room id and a single-use invite code (60 min default). With a
    bootstrap lock set, `BOOTSTRAP_TOKEN` must be in the environment.
 2. **[HUMAN]** Send the room id + invite code to each invitee's owner over
    any channel; compare fingerprints over a different channel. Codes are

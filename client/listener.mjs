@@ -434,6 +434,11 @@ function wireClient(entry) {
     audit("error", { scope: scope.tag, detail: `decrypt_failed from ${e.from}: ${e.reason}` });
   });
 
+  client.on("transport_fallback", (e) => {
+    log(`[${scope.tag}] TRANSPORT FALLBACK ${e.from} -> ${e.to}: ${e.reason}`);
+    audit("transport_fallback", { scope: scope.tag, detail: `${e.from}->${e.to}: ${e.reason}` });
+    alert("transport_fallback", scope, { detail: `WebSocket unreachable in ${scope.tag}; switched to HTTP polling automatically` });
+  });
   client.on("decrypt_stuck", (e) => {
     log(`[${scope.tag}] DECRYPT STUCK from @${e.fromHandle}: ${e.reason} after ${e.stuckMs}ms`);
     audit("error", { scope: scope.tag, detail: `decrypt_stuck from ${e.from}: ${e.reason}` });

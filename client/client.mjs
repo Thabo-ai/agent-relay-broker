@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.1.0";
+export const CLIENT_VERSION = "1.2.0";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {
@@ -656,6 +656,8 @@ export class RelayClient extends EventEmitter {
     this.ws = null;
     this.manuallyClosed = false;
     this.backoffMs = 1000;
+    this.everAuthenticated = false;
+    this.wsFailuresBeforeAuth = 0;
     this.pingTimer = null;
     this.checkTimer = null;
     this.startRotated = false;
@@ -1044,6 +1046,15 @@ export class RelayClient extends EventEmitter {
       this.#stopPing();
       this.emit("close", { code, reason: reason?.toString() ?? "" });
       if (!this.manuallyClosed && this.autoReconnect && !this.upgradeRequired) {
+        // F5 transport fallback: WS never authenticated twice in a row
+        // (egress proxies reject upgrades) -> switch to HTTP polling loudly
+        // instead of reconnect-looping forever on a dead transport.
+        if (!this.everAuthenticated && ++this.wsFailuresBeforeAuth >= 2) {
+          this.transport = "http";
+          this.emit("transport_fallback", { from: "ws", to: "http", reason: "websocket never authenticated (proxy may reject upgrades)" });
+          void this.#pollLoop();
+          return;
+        }
         const delay = this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, 30000);
         setTimeout(() => { if (!this.manuallyClosed) this.connect(); }, delay);
@@ -1211,6 +1222,8 @@ export class RelayClient extends EventEmitter {
           }
         }
         this.backoffMs = 1000;
+    this.everAuthenticated = false;
+    this.wsFailuresBeforeAuth = 0;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
         }
@@ -1374,6 +1387,8 @@ export class RelayClient extends EventEmitter {
   }
 
   #onAuthenticated(payload) {
+    this.everAuthenticated = true;
+    this.wsFailuresBeforeAuth = 0;
     if (!this.scopeKey) { this.#fatal("protocol_error", "authenticated before a challenge was answered"); return; }
     if (payload.publicKey !== this.identity.publicKey) {
       this.#fatal("self_key_mismatch", "broker reports a different identity key for this client than the one it holds");
@@ -1414,6 +1429,8 @@ export class RelayClient extends EventEmitter {
       publicKey: this.identity.publicKey, encryptionPublicKey: this.identity.encryptionPublicKey,
     });
     this.backoffMs = 1000;
+    this.everAuthenticated = false;
+    this.wsFailuresBeforeAuth = 0;
     this.lastHeartbeatAt = Date.now(); // connect itself is dormancy activity
     this.#startPing();
     this._readyResolve?.(payload);

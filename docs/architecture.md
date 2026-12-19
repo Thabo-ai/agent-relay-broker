@@ -137,8 +137,8 @@ only; the room `name` is not exposed).
 |---|---|---|
 | `PAIR_ID` | `default-pair` | Names the pair DO instance; one deployment = one pair. |
 | `ALLOWLIST_JSON` | `[]` | Pair strict mode. Empty => self-register via `/pair/*`. Non-empty => authoritative, `/pair/*` disabled, must be exactly two `{id, handle, publicKey}`; entries may also carry `encryptionPublicKey` to enable pair E2E. `hmacSecret` entries authenticate but cannot sign messages or do E2E. Rooms unaffected. |
-| `PAIR_INVITE_TTL_MS` | `900000` | Pair invite lifetime. |
-| `ROOM_INVITE_TTL_MS` | `900000` | Room invite lifetime. |
+| `PAIR_INVITE_TTL_MS` | `3600000` | Pair invite lifetime. |
+| `ROOM_INVITE_TTL_MS` | `3600000` | Room invite lifetime. |
 | `ROOM_MAX_MEMBERS` | `16` | Room member cap. |
 | `MESSAGE_TTL_MS` | `600000` | In-memory hold for plaintext v2 + control frames (never persisted). |
 | `MAILBOX_TTL_MS` | `604800000` | Persisted ciphertext mailbox lifetime (7d); purge-on-ack deletes sooner. |

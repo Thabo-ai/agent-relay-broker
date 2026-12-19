@@ -1295,7 +1295,7 @@ export class PairBroker extends BrokerBase {
   }
 
   private inviteTtlMs(): number {
-    return envInt(this.env, "PAIR_INVITE_TTL_MS", 900_000);
+    return envInt(this.env, "PAIR_INVITE_TTL_MS", 3_600_000);
   }
 
   private allowlist(): { list: IdentityConfig[]; source: "static" | "registered" } {
@@ -1882,7 +1882,7 @@ export class RoomBroker extends BrokerBase {
   }
 
   private inviteTtlMs(): number {
-    return envInt(this.env, "ROOM_INVITE_TTL_MS", 900_000);
+    return envInt(this.env, "ROOM_INVITE_TTL_MS", 3_600_000);
   }
 
   private idleTtlMs(): number {

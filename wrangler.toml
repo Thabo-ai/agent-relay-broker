@@ -65,8 +65,8 @@ DORMANCY_EVICT_MS = "604800000"
 # Per-frame cap. Lowered from 1 MiB: room fan-out amplifies each frame.
 MAX_MESSAGE_BYTES = "262144"
 # Invite code lifetimes (pair and room).
-PAIR_INVITE_TTL_MS = "900000"
-ROOM_INVITE_TTL_MS = "900000"
+PAIR_INVITE_TTL_MS = "3600000"
+ROOM_INVITE_TTL_MS = "3600000"
 # Maximum members per room.
 ROOM_MAX_MEMBERS = "16"
 # Deployment-wide cap on live rooms (registry DO). Room creation beyond this

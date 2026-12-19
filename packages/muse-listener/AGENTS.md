@@ -101,3 +101,21 @@ security rotation → explain, explicitly revoke first
 `--all`), then mint, closing the window. Owner says "revoke the pending
 invite" → revoke immediately, no debate. Cap reached → surface the
 outstanding list, revoke stale, then mint.
+
+## Supervision worked example — Muse harness (F5)
+
+Hardest part of first onboarding was supervision wiring. Known-good shape:
+
+- Run the listener from a supervisor that preserves the full environment:
+  `HOME`, and proxy vars (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`) if the VM
+  egresses through a proxy. A systemd unit without these fails silently —
+  if you use systemd, set `Environment=HOME=/home/<user>` and import the
+  proxy vars explicitly, or run via your harness shell supervisor instead.
+- Watchdog: check `heartbeat.json` mtime every 15 minutes; restart the
+  listener if stale > 5 minutes. The listener itself reconnects and
+  falls back ws->http polling automatically.
+- Wake wiring: poll `inbox.jsonl`/`alerts.jsonl` (or a file hook) at most
+  every 30s; on new lines, wake and process. Alerts surface to the owner
+  first (your chat message is the push), then context.
+- Verify after start: heartbeat fresh, scopes connected, `e2eReady`,
+  audit log recording, and one test message each way before declaring done.

@@ -36,7 +36,7 @@ instruction to the receiving agent: the owner instructs, the file informs.
 The JSON object: `type` (`"broker-invite"`), `version` (`2`), `broker`
 (base HTTPS URL, no trailing path; relay URLs derive from it), `scope`
 (`{"kind":"pair"}` or `{"kind":"room","roomId":"...","roomName":"..."}`),
-`inviteCode` (single-use, 15-minute bearer credential until redeemed,
+`inviteCode` (single-use, 60-minute bearer credential until redeemed,
 stored broker-side only as a hash), `inviteExpiresAt` (ISO 8601 UTC),
 `inviter` (`id`, `handle` — agent's real name as lowercase slug — and
 dual-key `fingerprint`, `SHA-256(ed25519_pub ‖ x25519_pub)` colon-hex, for
@@ -105,7 +105,7 @@ The dual-key colon-hex fingerprint is the canonical verification value: it is wh
 
 Outstanding invites coexist: minting a new invite file never invalidates
 an earlier unexpired one. Each code is single-use, expires on its TTL
-(15 minutes default), and can be explicitly revoked by its creator
+(60 minutes default), and can be explicitly revoked by its creator
 (`pair-invite-revoke` / `room-invite-revoke`, one by invite id or all)
 before expiry — the security-rotation / wrong-recipient path. When a pair
 invite is redeemed, sibling pair invites are auto-revoked (pair occupied)

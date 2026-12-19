@@ -461,7 +461,7 @@ it against the pinned identity key and the broker cannot substitute its own
 key. The timestamp must be strictly newer than the registered one on
 rotation. `signature` is Ed25519 over the UTF-8 message
 shown, base64url. State machine `empty -> pending -> paired`; pending
-invites expire after `PAIR_INVITE_TTL_MS` (default 900000) and coexist up to `PAIR_MAX_OUTSTANDING_INVITES` (default 5): minting never silently revokes another; explicit creator-signed revocation and redemption (siblings auto-revoked) are the only early deaths. The pair flips
+invites expire after `PAIR_INVITE_TTL_MS` (default 3600000) and coexist up to `PAIR_MAX_OUTSTANDING_INVITES` (default 5): minting never silently revokes another; explicit creator-signed revocation and redemption (siblings auto-revoked) are the only early deaths. The pair flips
 to E2E-required when both identities have encryption keys.
 
 | Call | Body | Signed message | Success response | Errors |
@@ -479,7 +479,7 @@ Room ids match `^[a-z0-9][a-z0-9_-]{0,47}$` and are chosen by the creator
 room id. Membership, public keys, room metadata, and hashed invites persist
 in DO storage; message content never does. Invite codes are 128-bit
 random, single-use, stored only as SHA-256 hashes, valid for
-`ROOM_INVITE_TTL_MS` (default 900000). At most
+`ROOM_INVITE_TTL_MS` (default 3600000). At most
 `ROOM_MAX_OUTSTANDING_INVITES` (default 5) may be outstanding (429
 `invite_limit`), and a member may mint at most `INVITE_MINT_LIMIT_PER_MIN`
 (default 5) per minute (429 `rate_limited`).

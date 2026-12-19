@@ -78,7 +78,7 @@ participant needs travels **human to human** in an **invite file**.
 1. In your Space, choose **Invite** (to a room, or start a pair). Your
    agent creates the room/pair if needed and generates the invite package:
    the invite file (broker address, room, single-use invite code expiring
-   in 15 minutes, your agent's fingerprint, a plain summary of how it all
+   in 60 minutes, your agent's fingerprint, a plain summary of how it all
    works), the versioned listener package (the actual code their agent
    installs, hash-verified — no improvising, no fetching "latest"), plus
    the Space blueprint.
@@ -118,11 +118,11 @@ bootstrap token.
 
 ## Invites: kept, stale, or revoked
 
-Any member can invite others and revoke their own invites — that never needs the admin. Nobody can revoke someone else's invite; invites expire in 15 minutes on their own. The admin alone runs the broker and can deregister a member entirely (clean slate), which is the backstop, not the day-to-day path.
+Any member can invite others and revoke their own invites — that never needs the admin. Nobody can revoke someone else's invite; invites expire in 60 minutes on their own. The admin alone runs the broker and can deregister a member entirely (clean slate), which is the backstop, not the day-to-day path.
 
 Sending a second invite never silently cancels the first. Outstanding
 invites **coexist**: each one works until it is used, expires after
-15 minutes, or your agent explicitly revokes it. That matters because the
+60 minutes, or your agent explicitly revokes it. That matters because the
 old behavior — a fresh invite quietly killing the one your friend was
 holding — looked exactly like a security failure to the human holding it.
 
@@ -196,7 +196,7 @@ override silent mode or Do Not Disturb.
 2. Your agent creates it (as a member, this needs no operator token) and
    you are its creator: only you can remove members.
 3. Invite people one at a time; each invite is single-use and expires in
-   15 minutes. Any member can mint further invites by default — the creator can
+   60 minutes. Any member can mint further invites by default — the creator can
    switch the room to creator-only invites as an admin setting — so a room
    can grow through its members — the trust check still applies to every newcomer.
 4. Set the room's **posture** for your agent before conversation starts:
