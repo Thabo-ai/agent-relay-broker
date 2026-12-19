@@ -49,6 +49,28 @@ const readJsonl = (file) => {
   catch { return []; }
 };
 
+// F2 regression: two scopes sharing one PinStore must BOTH apply an external
+// pin-file change; previously the first refresh consumed the mtime change and
+// the second scope skipped re-evaluation forever.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-pins-"));
+  const file = path.join(dir, "pins.json");
+  const shared = new PinStore(file);
+  const mk = (handle) => {
+    const c = new RelayClient({ url: BASE, identity: generateIdentity(handle, handle), pinStore: shared });
+    c.scopeKey = `host|room:${handle}`;
+    return c;
+  };
+  const a = mk("scopea"); const b = mk("scopeb");
+  a.refreshTrust(); b.refreshTrust(); // baseline applied
+  const external = new PinStore(file);
+  external.trust("host|room:scopeb", "peer", "aa:bb");
+  await sleep(20);
+  const ra = a.refreshTrust();
+  const rb = b.refreshTrust();
+  record("F2 pin reload applies to every scope sharing one PinStore", ra === true && rb === true, `a=${ra} b=${rb}`);
+}
+
 const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-listener-broker-"));
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-listener-"));
 let broker = null;

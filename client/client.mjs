@@ -855,8 +855,14 @@ export class RelayClient extends EventEmitter {
 
   /** Re-read the pin store (the CLI `trust` command edits it) and re-evaluate members / key distribution. */
   refreshTrust(force = false) {
-    const changed = this.pins.refresh() || force;
+    this.pins.refresh();
+    // F2: scopes share one PinStore in the listener. The first scope to tick
+    // reloads the file; mtime then looks unchanged to the others, which used
+    // to skip re-evaluating entirely (pin applied to pair, never to room).
+    // Track the store generation each client has applied instead.
+    const changed = force || this.pins.generation !== (this.appliedPinsGeneration ?? -1);
     if (!changed || !this.scopeKey) return false;
+    this.appliedPinsGeneration = this.pins.generation;
     for (const raw of [...this.raw.values()]) this.#observeMember(raw);
     this.#reconcileRoomKeys();
     this.emit("trust_updated");

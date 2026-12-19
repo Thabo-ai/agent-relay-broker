@@ -22,6 +22,7 @@ export class PinStore {
     this.file = file;
     this.data = { v: 1, scopes: {} };
     this.mtimeMs = 0;
+    this.generation = 0; // bumped on every reload/save; each client tracks what it has applied
     this.#load();
   }
 
@@ -32,6 +33,7 @@ export class PinStore {
       const raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
       if (raw && typeof raw === "object" && raw.scopes && typeof raw.scopes === "object") this.data = { v: 1, scopes: raw.scopes };
       this.mtimeMs = st.mtimeMs;
+      this.generation += 1;
     } catch {
       // Missing file: fresh store. An unreadable/corrupt file is NOT silently
       // replaced on read; the next save overwrites it, but only after the
@@ -55,6 +57,7 @@ export class PinStore {
   save() {
     if (!this.file) return;
     writeFileAtomic(this.file, JSON.stringify(this.data, null, 2) + "\n");
+    this.generation += 1;
     try { this.mtimeMs = fs.statSync(this.file).mtimeMs; } catch { /* noop */ }
   }
 
