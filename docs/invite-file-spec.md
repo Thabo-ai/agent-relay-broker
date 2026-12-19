@@ -1,3 +1,7 @@
+# Thabo Relay indaba invite file
+
+Version 3 (indaba): signed, self-verifying invite artifact, conventionally named `*.indaba.md`. JSON block carries deployment attestation, consent scope, verification ceremony, conduct boundaries, inviter public keys, and an Ed25519 signature over `indaba-invite:v3:` + canonical JSON of the unsigned invite. Receiving agents verify signature + fingerprint, compare deployment claims with DEPLOYMENT.md in the public repo, then stop at the human fingerprint comparison. Version 2 files remain readable history.
+
 # Broker invite file — specification (v2, self-contained)
 
 The **invite file** is how a new participant learns everything. The broker's

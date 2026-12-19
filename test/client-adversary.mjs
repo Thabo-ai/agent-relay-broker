@@ -10,7 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
-  generateIdentity, RelayClient, buildSignedEnvelope, assertSecureUrl, PinStore, ackCanonical,
+  generateIdentity, RelayClient, buildSignedEnvelope, assertSecureUrl, PinStore, ackCanonical, buildIndabaInvite, verifyIndabaInvite,
 } from "../client/client.mjs";
 import { acquireLock, writeFileAtomic } from "../client/fsutil.mjs";
 import { startFakeBroker, memberRecord } from "./fakebroker.mjs";
@@ -19,6 +19,16 @@ const results = [];
 function record(name, ok, detail = "") {
   results.push({ name, ok });
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`);
+}
+// Indaba invite v3: signed, self-verifying, tamper-evident.
+{
+  const inviter = generateIdentity("inviter", "inviter");
+  const invite = buildIndabaInvite({ broker: "https://broker.example", scope: { kind: "pair" }, code: "code123", expiresAt: new Date(Date.now() + 900000).toISOString(), identity: inviter, protocolSummary: "summary" });
+  record("indaba invite v3 verifies", verifyIndabaInvite(invite) === true && invite.artifact === "indaba" && invite.version === 3);
+  const tampered = { ...invite, inviteCode: "attacker-code" };
+  record("indaba invite tampering detected", verifyIndabaInvite(tampered) === false);
+  const swapped = { ...invite, inviter: { ...invite.inviter, publicKey: generateIdentity("mallory", "mallory").publicKey } };
+  record("indaba invite key swap detected", verifyIndabaInvite(swapped) === false);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adv-"));
