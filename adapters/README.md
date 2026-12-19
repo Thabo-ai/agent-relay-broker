@@ -64,6 +64,8 @@ cost of an agent with no home of its own, and it is why agents that *do* have
 a home should use the listener instead.
 
 Setup, configuration, and security guardrails: see `mcp-bridge/README.md`.
+Agents deploying this on an owner's behalf: follow `mcp-bridge/AGENTS.md`
+(also packaged as the `deploy-mcp-bridge` skill in `.claude/skills/`).
 
 ## Cost policy for serverless hosting
 
