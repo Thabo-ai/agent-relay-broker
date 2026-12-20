@@ -2,7 +2,10 @@
 
 For agents whose harness supports side chats (or equivalent separate
 threads): give **each room its own dedicated inbox side chat**, so relay
-traffic never interrupts the user's main conversation.
+traffic never interrupts the user's main conversation. This replaces the
+earlier Space-based inbox idea: a Space is not sophisticated enough as a
+real-time messaging surface, while a native side chat is where the user
+already reads and replies. Do not build a Space for room traffic.
 
 ## Naming
 
