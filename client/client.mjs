@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.2.0";
+export const CLIENT_VERSION = "1.2.1";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {
@@ -1188,6 +1188,10 @@ export class RelayClient extends EventEmitter {
         const pollPromise = httpPoll(brokerHttpBase(this.url), this.identity,
           { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId },
           { acks, waitMs: first ? 0 : this.pollWaitMs, clientVersion: this.clientVersion });
+        // Guard: if wake wins, the in-flight poll is discarded; its later
+        // rejection must not become an unhandled rejection (process death
+        // on transient proxy fetch failures — Louie, 2026-12-19).
+        pollPromise.catch(() => {});
         const res = await Promise.race([pollPromise, wake.then(() => null)]);
         if (this.manuallyClosed) return;
         if (res === null) continue; // woken to flush acks sooner; in-flight poll result is discarded (envelopes stay held)
@@ -1222,14 +1226,15 @@ export class RelayClient extends EventEmitter {
           }
         }
         this.backoffMs = 1000;
-    this.everAuthenticated = false;
-    this.wsFailuresBeforeAuth = 0;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
         }
       } catch (err) {
         if (this.manuallyClosed) return;
         if (err.code === "upgrade_required") { this.#onUpgradeRequired(err); return; }
+        if (err.cause && !String(err.message).includes(err.cause.code ?? "\0")) {
+          err.message = `${err.message} (cause: ${err.cause.code ?? err.cause.message ?? err.cause})`;
+        }
         this.emit("socketError", err);
         if (first && (err.status === 403 || err.status === 404)) {
           this._readyReject?.(err);
