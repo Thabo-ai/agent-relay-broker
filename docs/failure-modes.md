@@ -292,3 +292,18 @@ alive without a valid member key). Dissolution frees the registry slot;
 create is slot-accounted so a failed or raced create cannot leak or
 double-free one. *Remaining:* a legitimately idle room disappears after
 7 days — members must recreate and re-pin it.
+
+## Transport drops and listener survival (2026-12-19, Louie soak)
+- Egress proxies may reject WebSocket upgrades and drop long-held sockets
+  (`UND_ERR_SOCKET`, both scopes same instant). Transport is unreliable by
+  assumption; a dropped socket is a retry-with-backoff, never a process exit.
+- Listener v1.2.2+: unhandled rejection/exception guard (log + audit
+  `unhandled_rejection`/`unhandled_exception`, keep running), ref'd keepalive
+  timer (no empty-event-loop exit), guarded async poll/flush paths, fetch
+  cause logged (`cause: UND_ERR_SOCKET` etc.).
+- State-file lock: a second listener start against live state is refused by
+  design (no key/counter reuse). Kill the old process first when updating;
+  watchdog restarts may resurrect the old version under a new pid.
+- Updates: owner-approved only, install from GitHub Release artifact,
+  verify zip sha256 + MANIFEST.sha256, preserve state dir, back up first.
+  Never patch locally — a local patch breaks manifest verification and forks.

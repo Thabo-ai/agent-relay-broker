@@ -387,3 +387,10 @@ npx wrangler deploy --var DEBUG_STATE:0 --var ALLOW_PLAINTEXT:0   # [HUMAN auth 
 
 
 Owner alerts: the listener is the doorbell (`--alert-file`, metadata-only join/blocked/key-change/upgrade/deregistered/unacked-expired/dormancy events), the agent is the door that rings — surface-first in the owner's Muse chat, whose native push is the notification UI. No external push service. See `docs/always-on-listener.md`.
+## Listener releases
+
+Muse listener releases publish as GitHub Release artifacts
+(`listener-vX.Y.Z`, reproducible zip + sha256 in notes). Current: v1.2.2
+(listener survives transport drops). Install only with explicit owner
+approval; verify zip hash and `MANIFEST.sha256`; preserve state.
+

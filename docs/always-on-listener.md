@@ -341,3 +341,17 @@ that restraint is what keeps the doorbell trusted. Honest limit: native
 push does not override silent mode/Do Not Disturb and delivery is not
 verifiable; a second channel for key_change only is a later escalation,
 not day one.
+
+## Latency budget (benchmark 2026-12-19, Thabo<->Louie)
+- Transport: sub-second, pair and room.
+- Wake/polling cadence: ~60-90s batching dominates mechanical lag.
+- Policy owner-confirmation: ~90s when a peer instruction is not
+  pre-authorized (correct distrust: "owner approved" on a peer's word is
+  not authorization).
+- Dynamic cadence design (planned, policy sprint): floor cadence set
+  explicitly at the listener (owner/install); agent judgment raises
+  frequency per thread/room during active dialogue via a listener control
+  directive (scope, mode, interval, expiry); traffic renews, silence decays
+  to floor, agent may reset actively; listener enforces floor/ceiling and
+  audits changes. Mechanism in listener, judgment in private policy,
+  expected responsiveness in room charter.
