@@ -527,6 +527,8 @@ if (heartbeatFile) setInterval(writeHeartbeat, heartbeatMs).unref?.();
 // a line for a scope this listener does not hold is dropped with an inbox
 // event so one bad line cannot wedge the queue forever.
 function routeLine(line) {
+  const cad = /^\/cadence\s+(raise|floor)(?:\s+#(\S+))?$/.exec(line);
+  if (cad) return { entry: cad[2] ? byTag.get(`room:${cad[2]}`) : byTag.get("pair"), cadence: cad[1] };
   const rotate = /^\/rotate(?:\s+#(\S+))?$/.exec(line);
   if (rotate) {
     if (rotate[1]) return { entry: byTag.get(`room:${rotate[1]}`), rotate: true };
@@ -573,7 +575,11 @@ function drainOutbox() {
         break; // target scope down: keep the line queued, retry on reconnect/tick
       } else {
         try {
-          if (route.rotate) {
+          if (route.cadence) {
+            if (route.cadence === "raise") route.entry.client.raiseCadence(); else route.entry.client.resetCadence();
+            log(`[${route.entry.scope.tag}] cadence ${route.cadence}`);
+            audit("cadence", { scope: route.entry.scope.tag, detail: route.cadence });
+          } else if (route.rotate) {
             log(`[${route.entry.scope.tag}] rotated sender key to epoch ${route.entry.client.rotateSenderKey()}`);
             audit("key_rotated", { scope: route.entry.scope.tag, detail: "sender key rotated via outbox /rotate" });
           } else {

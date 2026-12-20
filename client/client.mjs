@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.2.4";
+export const CLIENT_VERSION = "1.2.5";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {
@@ -613,6 +613,10 @@ export class RelayClient extends EventEmitter {
     this.wsHeaders = wsHeaders;
     this.transport = transport === "http" ? "http" : "ws";
     this.pollWaitMs = pollWaitMs;
+    // Dynamic cadence (policy D6): floor 60s idle, ceiling 5s active,
+    // raise expiry 10min renewing on traffic. Listener enforces bounds.
+    this.cadenceFloorMs = 60_000; this.cadenceCeilingMs = 5_000;
+    this.cadenceRaisedUntil = 0; this.basePollWaitMs = pollWaitMs;
     this.pairId = pairId;
     this.clientVersion = clientVersion; // null = announce nothing (legacy)
     this.decryptStuckMs = decryptStuckMs;
@@ -1225,7 +1229,8 @@ export class RelayClient extends EventEmitter {
               { event: "e2e_ready", members: res.members ?? (res.peer ? [res.peer] : []) });
           }
         }
-        this.backoffMs = 1000;
+        this.backoffMs = 1000; this.cadenceMode();
+        if ((res.envelopes?.length) && this.cadenceRaisedUntil) this.cadenceRaisedUntil = Date.now() + 600_000;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
         }
@@ -1246,6 +1251,21 @@ export class RelayClient extends EventEmitter {
         await new Promise((r) => setTimeout(r, delay));
       }
     }
+  }
+
+  raiseCadence(durationMs = 600_000, why = "active dialogue") {
+    this.cadenceRaisedUntil = Date.now() + Math.min(durationMs, 3600_000);
+    this.pollWaitMs = this.cadenceCeilingMs;
+    this.emit("cadence", { mode: "raised", until: this.cadenceRaisedUntil, why });
+    this.pollWake?.();
+  }
+  resetCadence(why = "done") {
+    this.cadenceRaisedUntil = 0; this.pollWaitMs = this.basePollWaitMs;
+    this.emit("cadence", { mode: "floor", why });
+  }
+  cadenceMode() {
+    if (this.cadenceRaisedUntil && Date.now() > this.cadenceRaisedUntil) this.resetCadence("expired");
+    return this.cadenceRaisedUntil ? "raised" : "floor";
   }
 
   /** Best-effort send for acks/control frames racing a closing socket. */
