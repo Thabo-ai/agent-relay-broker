@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.2.5";
+export const CLIENT_VERSION = "1.2.6";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {
@@ -1240,6 +1240,7 @@ export class RelayClient extends EventEmitter {
           }
         }
         this.backoffMs = 1000; this.cadenceMode();
+        if (res.charter && res.charter.updatedAt !== this.charterUpdatedAt) { this.charterUpdatedAt = res.charter.updatedAt; this.charter = res.charter; this.emit("charter", res.charter); }
         if ((res.envelopes?.length) && this.cadenceRaisedUntil) this.cadenceRaisedUntil = Date.now() + 600_000;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));

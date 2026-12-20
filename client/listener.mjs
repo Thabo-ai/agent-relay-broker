@@ -294,6 +294,7 @@ function wireClient(entry) {
     writeHeartbeat();
     drainOutbox(); // flush anything queued while we were down
   });
+  client.on("charter", (c) => { log(`[${scope.tag}] charter updated ${c.updatedAt}`); audit("charter", {scope: scope.tag, detail: c.updatedAt}); inboxEvent(scope, "charter_updated", {updatedAt: c.updatedAt, text: c.text}); });
   client.on("close", ({ code }) => {
     entry.authenticated = false;
     log(`[${scope.tag}] disconnected (code ${code}); reconnecting…`);
