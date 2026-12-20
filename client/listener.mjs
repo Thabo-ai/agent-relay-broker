@@ -625,6 +625,14 @@ function shutdown() {
   for (const e of entries) { try { e.client.close(); } catch { /* noop */ } }
   process.exit(0);
 }
+// Transport drops must never kill the listener (Louie soak 2026-12-19):
+// log + audit unhandled rejections/exceptions and keep running; poll loop
+// retries with backoff.
+process.on("unhandledRejection", (err) => { log(`unhandledRejection (survived): ${err?.message ?? err}`); audit("unhandled_rejection", { detail: String(err?.message ?? err).slice(0,300) }); });
+process.on("uncaughtException", (err) => { log(`uncaughtException (survived): ${err?.message ?? err}`); audit("uncaught_exception", { detail: String(err?.message ?? err).slice(0,300) }); });
+// Keepalive: a ref'd timer so the process cannot exit on an empty event
+// loop while scopes are meant to be connected.
+setInterval(() => writeHeartbeat(), 30000);
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 

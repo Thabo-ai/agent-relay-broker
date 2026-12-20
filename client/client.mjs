@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.2.1";
+export const CLIENT_VERSION = "1.2.2";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {
@@ -1031,7 +1031,7 @@ export class RelayClient extends EventEmitter {
   connect() {
     this.manuallyClosed = false;
     if (this.transport === "http") {
-      void this.#pollLoop();
+      void this.#pollLoop().catch((err)=>this.emit("socketError",err));
       return this.ready;
     }
     const wsUrl = this.clientVersion
@@ -1052,7 +1052,7 @@ export class RelayClient extends EventEmitter {
         if (!this.everAuthenticated && ++this.wsFailuresBeforeAuth >= 2) {
           this.transport = "http";
           this.emit("transport_fallback", { from: "ws", to: "http", reason: "websocket never authenticated (proxy may reject upgrades)" });
-          void this.#pollLoop();
+          void this.#pollLoop().catch((err)=>this.emit("socketError",err));
           return;
         }
         const delay = this.backoffMs;
@@ -1142,7 +1142,7 @@ export class RelayClient extends EventEmitter {
     this.#assertOpen();
     if (this.transport === "http") {
       this.httpOutbox.push(envlp);
-      void this.#flushHttpOutbox();
+      void this.#flushHttpOutbox().catch((err)=>this.#emitError(err.code??"http_send_failed",`http flush failed: ${err.message}`));
       return;
     }
     this.ws.send(JSON.stringify(envlp));
