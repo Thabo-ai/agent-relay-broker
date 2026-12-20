@@ -1828,6 +1828,7 @@ interface RoomMeta {
   createdBy: string;
   /** Who may mint invites: "any" member (default) or "creator" only. Creator admin setting. */
   invitePolicy?: "any" | "creator";
+  charter?: { text: string; updatedAt: string; updatedBy: string };
 }
 
 interface RoomInvite {
@@ -2004,7 +2005,7 @@ export class RoomBroker extends BrokerBase {
       });
     }
     if (url.pathname === "/internal/admin-remove") return this.adminRemove(request);
-    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
+    const m = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(create|join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|charter|send|poll)$/.exec(url.pathname);
     if (!m) return jsonError(404, "not_found", "unknown room path");
     const [, roomId, action] = m;
     if (action === "status") {
@@ -2036,6 +2037,7 @@ export class RoomBroker extends BrokerBase {
     if (action === "invite") return this.roomInvite(roomId, body);
     if (action === "invite-revoke") return this.roomInviteRevoke(roomId, body);
     if (action === "policy") return this.roomPolicy(roomId, body);
+    if (action === "charter") return this.roomCharter(roomId, body);
     if (action === "enckey") return this.roomEnckey(roomId, body);
     if (action === "remove") return this.roomRemove(roomId, body);
     return this.roomLeave(roomId, body);
@@ -2215,6 +2217,20 @@ export class RoomBroker extends BrokerBase {
     await this.persistRegistry();
     await this.touch();
     return Response.json({ roomId, invitePolicy: policy });
+  }
+
+  /** Room charter (Indaba): creator sets, members pull via poll. Signed room:charter:<room>:<id>:<ts>:<sha256hex>. */
+  private async roomCharter(roomId: string, body: Record<string, unknown>): Promise<Response> {
+    const text = typeof body.charter === "string" ? body.charter : "";
+    if (!text || text.length > 20000) return jsonError(400, "bad_charter", "charter text required, max 20000 chars");
+    const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map(b=>b.toString(16).padStart(2,"0")).join("");
+    const who = await this.verifyMemberAction(roomId, "charter", body, `:${digest}`);
+    if (who instanceof Response) return who;
+    if (!this.meta || who.id !== this.meta.createdBy) return jsonError(403, "not_creator", "only the room creator sets the charter");
+    this.meta.charter = { text, updatedAt: new Date().toISOString(), updatedBy: who.id };
+    await this.persistRegistry(); await this.touch();
+    this.broadcast(who.id, makeEnvelope("broker", "unknown", "presence", { event: "charter_updated", room: roomId, updatedAt: this.meta.charter.updatedAt }));
+    return Response.json({ roomId, charterUpdatedAt: this.meta.charter.updatedAt });
   }
 
   /** Register/rotate the caller's encryption key (signed, timestamped). */
@@ -2602,6 +2618,7 @@ export class RoomBroker extends BrokerBase {
       ...(who.encryptionPublicKey ? { encryptionPublicKey: who.encryptionPublicKey } : {}),
       e2eReady: this.roomRequired(),
       members: this.memberList(),
+      charter: this.meta.charter ?? null,
       envelopes,
     });
   }
@@ -3223,7 +3240,7 @@ export default {
       }
       return registryPost(env, "/members/tree", { id });
     }
-    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|send|poll)$/.exec(url.pathname);
+    const roomMatch = /^\/rooms\/([a-z0-9][a-z0-9_-]{0,47})\/(join|invite|invite-revoke|leave|remove|enckey|status|relay|policy|charter|send|poll)$/.exec(url.pathname);
     if (roomMatch) {
       if (roomMatch[2] === "relay") {
         if (request.headers.get("Upgrade") !== "websocket") {
