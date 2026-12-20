@@ -426,6 +426,16 @@ export function roomSetInvitePolicy(base, identity, roomId, invitePolicy) {
   });
 }
 
+/** Creator sets room charter (Indaba); members pull via poll. */
+export async function roomSetCharter(base, identity, roomId, charter) {
+  const timestamp = Date.now();
+  const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(charter)))].map(b=>b.toString(16).padStart(2,"0")).join("");
+  return apiCall(base, `/rooms/${roomId}/charter`, {
+    id: identity.id, timestamp, charter,
+    signature: signWithIdentity(identity, `room:charter:${roomId}:${identity.id}:${timestamp}:${digest}`),
+  });
+}
+
 /** Whole invite tree (members only, signed; includes lastSeen + dormancy state). */
 export function networkTree(base, identity) {
   const timestamp = Date.now();
