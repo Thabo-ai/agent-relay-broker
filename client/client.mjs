@@ -58,7 +58,7 @@ export { fingerprintIdentity, HPKE_SUITE, PinStore, safetyCode, SAFETY_CODE_VERS
 /** Listener/client package version announced to the broker (source of truth:
  * packages/muse-listener/VERSION — keep in sync). Broker rejects announced
  * versions below its MIN_LISTENER_VERSION with upgrade_required. */
-export const CLIENT_VERSION = "1.2.3";
+export const CLIENT_VERSION = "1.2.4";
 
 /** Typed broker rejection: this listener version is not supported. */
 export class UpgradeRequiredError extends Error {

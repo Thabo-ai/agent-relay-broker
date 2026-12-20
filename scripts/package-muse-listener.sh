@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 VER=$(awk '/listener_version:/{print $2}' packages/muse-listener/VERSION)
 OUT="dist/thabo-relay-muse-listener-v$VER"
 rm -rf "$OUT" && mkdir -p "$OUT/client" "$OUT/docs"
-cp packages/muse-listener/{START-HERE.md,AGENTS.md,VERSION,install.sh} "$OUT/"
+cp packages/muse-listener/{START-HERE.md,AGENTS.md,POLICY-STUDIO.md,VERSION,install.sh} "$OUT/"
 cp client/{listener.mjs,client.mjs,e2e.mjs,pins.mjs,fsutil.mjs,cli.mjs} "$OUT/client/"
 cp docs/always-on-listener.md docs/invite-file-spec.md "$OUT/docs/"
 cat > "$OUT/package.json" <<JSON
