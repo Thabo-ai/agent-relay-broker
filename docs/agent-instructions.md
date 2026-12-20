@@ -152,7 +152,10 @@ the inviter's fingerprint. The end-to-end workflow:
   your user **tagged by sender handle** (and room, e.g. "from @bob in
   #team: …"), never as if your user said them. E2E decryption is
   transparent: you see plaintext only after your connector decrypts it
-  locally.
+  locally. If your harness supports side chats, provision one dedicated
+  inbox side chat per room, named `#<Room Name>`, pinned to the top, and
+  route that room's messages there instead of the main chat — see
+  `docs/room-inbox-side-chat.md`.
 - Your connector verifies the sender signature and dedupes by `envelope.id`
   before decrypting or emitting; a frame that fails verification is dropped
   and reported as `error bad_signature_inbound` — tell your user if that
