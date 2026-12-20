@@ -52,6 +52,15 @@ export function appendPrivate(file, data) {
   try { fs.chmodSync(file, 0o600); } catch { /* noop */ }
 }
 
+function bootId() {
+  try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { return null; }
+}
+function procStart(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  } catch { return null; }
+}
 function pidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -74,7 +83,7 @@ export function acquireLock(file) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockFile, "wx", 0o600);
-      fs.writeSync(fd, String(process.pid));
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, bootId: bootId(), start: procStart(process.pid) }));
       fs.closeSync(fd);
       heldLocks.add(lockFile);
       if (!exitHookInstalled) {
@@ -86,9 +95,18 @@ export function acquireLock(file) {
       };
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
-      let owner = NaN;
-      try { owner = Number(fs.readFileSync(lockFile, "utf8").trim()); } catch { /* raced away */ }
-      if (Number.isFinite(owner) && owner !== process.pid && pidAlive(owner)) {
+      let owner = NaN, lockBoot = null, lockStart = null;
+      try {
+        const raw = fs.readFileSync(lockFile, "utf8").trim();
+        try { const j = JSON.parse(raw); owner = Number(j.pid); lockBoot = j.bootId ?? null; lockStart = j.start ?? null; }
+        catch { owner = Number(raw); }
+      } catch { /* raced away */ }
+      // VM replacement/reboot: lock from a previous boot is stale even if
+      // its pid was reused by an unrelated live process. Same for pid reuse
+      // within a boot (start time differs).
+      const staleBoot = lockBoot && bootId() && lockBoot !== bootId();
+      const reusedPid = lockStart && procStart(owner) && String(lockStart) !== String(procStart(owner));
+      if (!staleBoot && !reusedPid && Number.isFinite(owner) && owner !== process.pid && pidAlive(owner)) {
         throw Object.assign(new Error(`state file ${file} is in use by process ${owner} (lock ${lockFile}); two processes on one state file would reuse keys and counters`), { code: "state_locked" });
       }
       if (owner === process.pid && heldLocks.has(lockFile)) {
