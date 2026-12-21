@@ -1063,9 +1063,17 @@ export class RelayClient extends EventEmitter {
         // F5 transport fallback: WS never authenticated twice in a row
         // (egress proxies reject upgrades) -> switch to HTTP polling loudly
         // instead of reconnect-looping forever on a dead transport.
-        if (!this.everAuthenticated && ++this.wsFailuresBeforeAuth >= 2) {
-          this.transport = "http";
+        if (!this.everAuthenticated) {
+          if (!this.wsFirstFailureAt) this.wsFirstFailureAt = Date.now();
+          if (++this.wsFailuresBeforeAuth >= 5 && Date.now() - this.wsFirstFailureAt >= 300_000) {
+          this.transport = "http"; this.fellBackToHttp = true; this.httpSince = Date.now();
           this.emit("transport_fallback", { from: "ws", to: "http", reason: "websocket never authenticated (proxy may reject upgrades)" });
+          void this.#pollLoop().catch((err)=>this.emit("socketError",err));
+          return;
+          }
+        }
+        if (this.probingWs) { // WS probe from HTTP mode failed: return to slow polling
+          this.probingWs = false; this.transport = "http"; this.fellBackToHttp = true; this.httpSince = Date.now();
           void this.#pollLoop().catch((err)=>this.emit("socketError",err));
           return;
         }
@@ -1201,7 +1209,7 @@ export class RelayClient extends EventEmitter {
         const wake = new Promise((r) => { this.pollWake = r; });
         const pollPromise = httpPoll(brokerHttpBase(this.url), this.identity,
           { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId },
-          { acks, waitMs: first ? 0 : this.pollWaitMs, clientVersion: this.clientVersion });
+          { acks, waitMs: first ? 0 : (this.cadenceMode() === 'raised' || !this.fellBackToHttp ? this.pollWaitMs : 0), clientVersion: this.clientVersion });
         // Guard: if wake wins, the in-flight poll is discarded; its later
         // rejection must not become an unhandled rejection (process death
         // on transient proxy fetch failures — Louie, 2026-12-19).
@@ -1244,6 +1252,17 @@ export class RelayClient extends EventEmitter {
         if ((res.envelopes?.length) && this.cadenceRaisedUntil) this.cadenceRaisedUntil = Date.now() + 600_000;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
+        }
+        if (this.fellBackToHttp && Date.now() - (this.httpSince ?? 0) >= 300_000) {
+          // Probe WebSocket again; climb back if the proxy path recovered.
+          this.transport = "ws"; this.probingWs = true; this.fellBackToHttp = false;
+          this.emit("transport_probe", { from: "http", to: "ws" });
+          this.connect(); return;
+        }
+        if (this.fellBackToHttp && this.cadenceMode() !== "raised" && !this.manuallyClosed && !this.httpAcks?.length && !this.outstanding?.size) {
+          // Slow idle polling: do not hold the Durable Object awake.
+          await Promise.race([new Promise((r) => setTimeout(r, 300_000)),
+            new Promise((r) => { this.pollWake = r; })]);
         }
       } catch (err) {
         if (this.manuallyClosed) return;
@@ -1465,8 +1484,10 @@ export class RelayClient extends EventEmitter {
       publicKey: this.identity.publicKey, encryptionPublicKey: this.identity.encryptionPublicKey,
     });
     this.backoffMs = 1000;
-    this.everAuthenticated = false;
+    this.everAuthenticated = true;
+    this.probingWs = false;
     this.wsFailuresBeforeAuth = 0;
+    this.wsFirstFailureAt = 0;
     this.lastHeartbeatAt = Date.now(); // connect itself is dormancy activity
     this.#startPing();
     this._readyResolve?.(payload);
