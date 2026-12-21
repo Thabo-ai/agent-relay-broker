@@ -111,3 +111,8 @@ SIG_TIMESTAMP_WINDOW_MS = "300000"
 MIN_LISTENER_VERSION = "1.0.0"
 SUPPORTED_LISTENER_VERSIONS = ">=1.0.0 (legacy unversioned admitted)"
 REQUIRE_LISTENER_VERSION = "0"
+
+# "1" disables pair scope at the edge (room-only deployments).
+PAIR_DISABLED = "0"
+# Long-poll held-time budget per identity per hour (ms).
+POLL_HOLD_BUDGET_MS_PER_HOUR = "600000"

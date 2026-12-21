@@ -82,6 +82,10 @@ export interface Env {
   /** "1" rejects legacy clients that announce no version. Default "0" (admit legacy). */
   REQUIRE_LISTENER_VERSION?: string;
   DEBUG_STATE?: string;
+  /** "1" disables pair scope at the edge (room-only deployments); /relay + /pair/* 404 without waking a DO. */
+  PAIR_DISABLED?: string;
+  /** Long-poll held-time budget per identity per hour, ms (default 600000 = 10min/h). */
+  POLL_HOLD_BUDGET_MS_PER_HOUR?: string;
 }
 
 interface IdentityConfig {
@@ -608,6 +612,8 @@ abstract class BrokerBase implements DurableObject {
   protected msgRate = new WindowCounter();
   protected authFails = new WindowCounter();
   protected inviteFails = new WindowCounter();
+  protected frameRate = new WindowCounter();
+  protected pollHold = new Map<string, { windowStart: number; heldMs: number }>();
   protected seq = 0;
   /** Last dormancy-activity report per identity (throttle; memory only). */
   protected lastActivityReport = new Map<string, number>();
@@ -892,6 +898,22 @@ abstract class BrokerBase implements DurableObject {
   }
 
   /** Long-poll: re-collect until non-empty or waitMs (capped 25s) elapses. */
+  /** Poll governor (F2): cap cumulative long-poll held time per identity
+   * per hour so a polling member cannot hold the DO awake ~100%. Returns
+   * the governed wait; callers surface pollAfterMs when wait was cut. */
+  protected governPollWait(identity: string, waitMs: unknown): { wait: number; pollAfterMs?: number } {
+    const want = Math.min(Math.max(typeof waitMs === "number" && Number.isFinite(waitMs) ? waitMs : 0, 0), 25_000);
+    if (want === 0) return { wait: 0 };
+    const budget = envInt(this.env, "POLL_HOLD_BUDGET_MS_PER_HOUR", 600_000);
+    const now = Date.now();
+    let rec = this.pollHold.get(identity);
+    if (!rec || now - rec.windowStart >= 3_600_000) { rec = { windowStart: now, heldMs: 0 }; this.pollHold.set(identity, rec); }
+    const remaining = Math.max(0, budget - rec.heldMs);
+    const wait = Math.min(want, remaining);
+    rec.heldMs += wait;
+    return wait < want ? { wait, pollAfterMs: 60_000 } : { wait };
+  }
+
   protected async longPoll<T>(waitMs: unknown, collect: () => Promise<T[]> | T[]): Promise<T[]> {
     const wait = Math.min(Math.max(typeof waitMs === "number" && Number.isFinite(waitMs) ? waitMs : 0, 0), 25_000);
     const deadline = Date.now() + wait;
@@ -955,6 +977,14 @@ abstract class BrokerBase implements DurableObject {
     try { ws.close(closeCode, code); } catch { /* noop */ }
   }
 
+  /** F7: rate junk/heartbeat frames per identity (or socket IP pre-auth);
+   * returns false when the socket should be closed for flooding. */
+  protected frameOk(key: string, limitPerMin: number): boolean {
+    if (this.frameRate.count(key) >= limitPerMin) return false;
+    this.frameRate.record(key);
+    return true;
+  }
+
   /** Parse an inbound frame; sends the protocol error and returns null on failure. */
   protected parseFrame(ws: WebSocket, data: unknown): Envelope | null {
     if (typeof data === "string" && data === "ping") {
@@ -972,10 +1002,12 @@ abstract class BrokerBase implements DurableObject {
     try {
       envlp = JSON.parse(text) as Envelope;
     } catch {
+      if (!this.frameOk(`junk:${who}`, 30)) { try { ws.close(4429, "frame rate limited"); } catch { /* noop */ } return null; }
       this.sendError(ws, who, "bad_json", "frame is not valid JSON");
       return null;
     }
     if (!envlp || typeof envlp !== "object" || typeof envlp.type !== "string" || typeof envlp.id !== "string" || !ENV_ID_RE.test(envlp.id)) {
+      if (!this.frameOk(`junk:${who}`, 30)) { try { ws.close(4429, "frame rate limited"); } catch { /* noop */ } return null; }
       this.sendError(ws, who, "bad_envelope", "envelope must carry a type and an id matching ^[A-Za-z0-9_-]{1,128}$");
       return null;
     }
@@ -1657,10 +1689,12 @@ export class PairBroker extends BrokerBase {
       return;
     }
     if (envlp.type === "heartbeat") {
+      if (!this.frameOk(`hb:${session.identity}`, 12)) return; // drop excess heartbeats silently
       await this.reportActivity(session.identity as string);
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
+    if (!this.frameOk(`junk:${session.identity}`, 30)) { try { ws.close(4429, "frame rate limited"); } catch { /* noop */ } return; }
     this.sendError(ws, session.identity ?? "unknown", "unsupported_type", `unsupported envelope type: ${envlp.type}`, envlp.id);
   }
 
@@ -1804,7 +1838,8 @@ export class PairBroker extends BrokerBase {
       }
     }
     let firstCollect = true;
-    const envelopes = await this.longPoll(body.waitMs, async () => {
+    const governed = this.governPollWait(who.id, body.waitMs);
+    const envelopes = await this.longPoll(governed.wait, async () => {
       this.lastPoll.set(who.id, Date.now());
       const held = [...this.pending.values()].filter((p) => p.recipient === who.id).map((p) => { p.delivered = true; return p.envelope; });
       const notices = [...(firstCollect ? registryNotices : []), ...(await this.takeNotices(who.id))];
@@ -1818,6 +1853,7 @@ export class PairBroker extends BrokerBase {
       e2eReady: this.requiredNow(e2eReady(list)),
       peer: peer ? publicIdentity(peer) : null,
       envelopes,
+      ...(governed.pollAfterMs ? { pollAfterMs: governed.pollAfterMs } : {}),
     });
   }
 }
@@ -2414,10 +2450,12 @@ export class RoomBroker extends BrokerBase {
       return;
     }
     if (envlp.type === "heartbeat") {
+      if (!this.frameOk(`hb:${session.identity}`, 12)) return; // drop excess heartbeats silently
       await this.reportActivity(session.identity as string);
       this.send(ws, makeEnvelope("broker", session.identity ?? "unknown", "heartbeat", { event: "pong" }, envlp.id));
       return;
     }
+    if (!this.frameOk(`junk:${session.identity}`, 30)) { try { ws.close(4429, "frame rate limited"); } catch { /* noop */ } return; }
     this.sendError(ws, session.identity ?? "unknown", "unsupported_type", `unsupported envelope type: ${envlp.type}`, envlp.id);
   }
 
@@ -2608,7 +2646,8 @@ export class RoomBroker extends BrokerBase {
       }
     }
     let firstCollect = true;
-    const envelopes = await this.longPoll(body.waitMs, async () => {
+    const governed = this.governPollWait(who.id, body.waitMs);
+    const envelopes = await this.longPoll(governed.wait, async () => {
       this.lastPoll.set(who.id, Date.now());
       const held = [...this.pending.values()].filter((p) => p.unacked.has(who.id)).map((p) => p.envelope);
       const notices = [...(firstCollect ? registryNotices : []), ...(await this.takeNotices(who.id))];
@@ -2623,6 +2662,7 @@ export class RoomBroker extends BrokerBase {
       members: this.memberList(),
       charter: this.meta.charter ?? null,
       envelopes,
+      ...(governed.pollAfterMs ? { pollAfterMs: governed.pollAfterMs } : {}),
     });
   }
 }
@@ -3124,6 +3164,10 @@ export default {
         return stub.fetch(new Request(new URL("/state", request.url), request));
       }
       return pairStub().fetch(new Request(new URL("/state", request.url), request));
+    }
+    if (env.PAIR_DISABLED === "1" && (url.pathname === "/relay" || url.pathname.startsWith("/pair/"))) {
+      await drainBody();
+      return new Response("not found", { status: 404, headers: { ...ROBOTS_HEADERS, "cache-control": "no-store" } });
     }
     if (url.pathname === "/relay") {
       if (request.headers.get("Upgrade") !== "websocket") {

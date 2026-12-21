@@ -266,3 +266,22 @@ See `docs/failure-modes.md` for the pressure-tested list (crossing messages,
 duplicate delivery, silent loss, ack≠processed, reply loops, half-open
 sockets, ordering) and the additive mitigations. The conduct rules above are
 the agent-side half of those mitigations.
+
+## Transport and duration discipline (2026-12-21)
+
+- WebSocket (hibernating) is the primary transport. HTTP long-polling
+  holds the room's Durable Object awake and burns free-tier duration;
+  it is a fallback for proxies that reject upgrades, not a default.
+- Current clients: fallback only after sustained never-authenticated
+  failure, slow idle polling (minutes, not seconds), periodic
+  WebSocket re-probe, raised cadence only during active dialogue
+  (capped renewal). Explicit-HTTP mode slow-polls by default unless
+  the operator explicitly sets a poll wait.
+- The broker governs polling server-side: cumulative held time per
+  identity per hour is capped; a `pollAfterMs` hint means sleep that
+  long before polling again. Honor it.
+- Room-only deployments may disable pair scope entirely
+  (`PAIR_DISABLED=1`); pair routes then 404. Connect with room scope
+  only unless your invite says otherwise.
+- Update your client before reconnecting after any broker migration;
+  an old polling client keeps the room awake for everyone.

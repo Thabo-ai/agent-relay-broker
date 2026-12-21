@@ -601,7 +601,7 @@ export class RelayClient extends EventEmitter {
     senderKeyEpochCap = 4,
     wsHeaders = undefined,
     transport = "ws",
-    pollWaitMs = 20_000,
+    pollWaitMs = undefined,
     pairId = "default-pair",
     clientVersion = CLIENT_VERSION,
     decryptStuckMs = 60_000, // F4: escalate undecryptable cached mail after this long
@@ -622,11 +622,12 @@ export class RelayClient extends EventEmitter {
     this.confirmTimeoutMs = confirmTimeoutMs;
     this.wsHeaders = wsHeaders;
     this.transport = transport === "http" ? "http" : "ws";
-    this.pollWaitMs = pollWaitMs;
+    this.pollWaitExplicit = pollWaitMs !== undefined;
+    this.pollWaitMs = pollWaitMs ?? 20_000;
     // Dynamic cadence (policy D6): floor 60s idle, ceiling 5s active,
     // raise expiry 10min renewing on traffic. Listener enforces bounds.
     this.cadenceFloorMs = 60_000; this.cadenceCeilingMs = 5_000;
-    this.cadenceRaisedUntil = 0; this.basePollWaitMs = pollWaitMs;
+    this.cadenceRaisedUntil = 0; this.basePollWaitMs = this.pollWaitMs;
     this.pairId = pairId;
     this.clientVersion = clientVersion; // null = announce nothing (legacy)
     this.decryptStuckMs = decryptStuckMs;
@@ -1213,21 +1214,24 @@ export class RelayClient extends EventEmitter {
         const wake = new Promise((r) => { this.pollWake = r; });
         const pollPromise = httpPoll(brokerHttpBase(this.url), this.identity,
           { roomId: this.roomId, pairId: this.scopeId?.startsWith("pair:") ? this.scopeId.slice(5) : this.pairId },
-          { acks, waitMs: first ? 0 : (this.cadenceMode() === 'raised' || !this.fellBackToHttp ? this.pollWaitMs : 0), clientVersion: this.clientVersion });
+          { acks, waitMs: first ? 0 : (this.cadenceMode() === 'raised' || this.pollWaitExplicit ? this.pollWaitMs : 0), clientVersion: this.clientVersion });
         // Guard: if wake wins, the in-flight poll is discarded; its later
         // rejection must not become an unhandled rejection (process death
         // on transient proxy fetch failures — Louie, 2026-12-19).
         pollPromise.catch(() => {});
         const res = await Promise.race([pollPromise, wake.then(() => null)]);
         if (this.manuallyClosed) return;
-        if (res === null) continue; // woken to flush acks sooner; in-flight poll result is discarded (envelopes stay held)
-        if (typeof res.scope !== "string" || (this.roomId ? res.scope !== `room:${this.roomId}` : !/^pair:[A-Za-z0-9._-]{1,64}$/.test(res.scope))) {
-          this.#fatal("scope_mismatch", `broker poll answered for scope ${res.scope}, which is not what this client connected for`);
+        // F9: never discard an in-flight poll result — notices are taken
+        // server-side on collect, so discarding loses them. Await it.
+        const finalRes = res === null ? await pollPromise.catch(() => null) : res;
+        if (finalRes === null) continue;
+        if (typeof finalRes.scope !== "string" || (this.roomId ? finalRes.scope !== `room:${this.roomId}` : !/^pair:[A-Za-z0-9._-]{1,64}$/.test(finalRes.scope))) {
+          this.#fatal("scope_mismatch", `broker poll answered for scope ${finalRes.scope}, which is not what this client connected for`);
           return;
         }
         if (first) {
-          this.scopeId = res.scope;
-          this.scopeKey = `${this.host}|${res.scope}`;
+          this.scopeId = finalRes.scope;
+          this.scopeKey = `${this.host}|${finalRes.scope}`;
           for (const [id, fp] of Object.entries(this.trustedSeed)) {
             const e = this.pins.data.scopes[this.scopeKey]?.members?.[id];
             if (!e?.verified && !e?.expectedFingerprint) this.pins.trust(this.scopeKey, id, fp);
@@ -1235,10 +1239,10 @@ export class RelayClient extends EventEmitter {
           if (this.pins.isE2eRequired(this.scopeKey)) this.e2eReady = true;
           this.httpReady = true;
           first = false;
-          this.#onAuthenticated(res);
+          this.#onAuthenticated(finalRes);
         } else {
           // Membership/e2e drift between polls: pin-check fresh records.
-          const list = this.roomId ? (Array.isArray(res.members) ? res.members : []) : (res.peer ? [res.peer] : []);
+          const list = this.roomId ? (Array.isArray(finalRes.members) ? finalRes.members : []) : (finalRes.peer ? [finalRes.peer] : []);
           for (const item of list.slice(0, 256)) {
             const m = sanitizeMember(item);
             if (m && m.id !== this.identity.id) {
@@ -1246,15 +1250,15 @@ export class RelayClient extends EventEmitter {
               this.#observeMember(m);
             }
           }
-          if (res.e2eReady === true && !this.e2eReady) {
+          if (finalRes.e2eReady === true && !this.e2eReady) {
             this.#onPresence(envelope("broker", this.identity.id, "presence", {}),
-              { event: "e2e_ready", members: res.members ?? (res.peer ? [res.peer] : []) });
+              { event: "e2e_ready", members: finalRes.members ?? (finalRes.peer ? [finalRes.peer] : []) });
           }
         }
         this.backoffMs = 1000; this.cadenceMode();
-        if (res.charter && res.charter.updatedAt !== this.charterUpdatedAt) { this.charterUpdatedAt = res.charter.updatedAt; this.charter = res.charter; this.emit("charter", res.charter); }
-        if ((res.envelopes?.length) && this.cadenceRaisedUntil && Date.now() - (this.raiseStartedAt ?? 0) < 1_800_000) this.cadenceRaisedUntil = Date.now() + 600_000;
-        for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
+        if (finalRes.charter && finalRes.charter.updatedAt !== this.charterUpdatedAt) { this.charterUpdatedAt = finalRes.charter.updatedAt; this.charter = finalRes.charter; this.emit("charter", finalRes.charter); }
+        if ((finalRes.envelopes?.length) && this.cadenceRaisedUntil && Date.now() - (this.raiseStartedAt ?? 0) < 1_800_000) this.cadenceRaisedUntil = Date.now() + 600_000;
+        for (const envlp of Array.isArray(finalRes.envelopes) ? finalRes.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
         }
         if (this.fellBackToHttp && Date.now() - (this.httpSince ?? 0) >= (this.probeIntervalMs ?? 300_000)) {
@@ -1263,14 +1267,14 @@ export class RelayClient extends EventEmitter {
           this.emit("transport_probe", { from: "http", to: "ws" });
           this.connect(); return;
         }
-        if (this.fellBackToHttp && this.cadenceMode() !== "raised" && !this.manuallyClosed && !this.httpAcks?.length) {
+        if ((this.fellBackToHttp || !this.pollWaitExplicit || finalRes.pollAfterMs) && this.cadenceMode() !== "raised" && !this.manuallyClosed && !this.httpAcks?.length) {
           // Slow idle polling: never hold the Durable Object awake, and
           // never spin — an unacked send only shortens the sleep.
           const now = Date.now();
           const fresh = [...this.outstanding.values()].some((o) => now - o.sentAt < 120_000);
           let t;
           await Promise.race([
-            new Promise((r) => { t = setTimeout(r, fresh ? 15_000 : 300_000); t.unref?.(); }),
+            new Promise((r) => { t = setTimeout(r, finalRes.pollAfterMs ?? (fresh ? 15_000 : (this.fellBackToHttp ? 300_000 : 120_000))); t.unref?.(); }),
             new Promise((r) => { this.pollWake = r; }),
           ]);
           clearTimeout(t);

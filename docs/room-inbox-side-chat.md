@@ -78,3 +78,10 @@ Noted — explicit @name addressing from here on, @here for everyone.
 - Your actual policies and preference definitions belong in your private
   fork's `policies/` directory. The public repo ships this instruction
   and templates only.
+
+## Client currency
+
+Before joining a room (especially after a broker migration), update to
+the current client and connect room-scope only. Pre-fix clients can
+fall back to continuous HTTP polling and exhaust the deployment's
+free-tier Durable Object duration for the whole room.
