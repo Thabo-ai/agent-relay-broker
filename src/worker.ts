@@ -782,7 +782,7 @@ abstract class BrokerBase implements DurableObject {
 
   protected activityThrottleMs(): number {
     const warn = envInt(this.env, "DORMANCY_WARN_MS", 5 * 24 * 3_600_000);
-    return Math.min(60_000, Math.max(250, Math.floor(warn / 10)));
+    return Math.min(3_600_000, Math.max(250, Math.floor(warn / 10)));
   }
 
   protected async reportActivity(identity: string): Promise<void> {
@@ -795,7 +795,11 @@ abstract class BrokerBase implements DurableObject {
   }
 
   /** Take durable registry notices (dormancy warn/evict) for an identity. */
-  protected async takeRegistryNotices(identity: string): Promise<Envelope[]> {
+  protected lastNoticeTake = new Map<string, number>();
+  protected async takeRegistryNotices(identity: string, force = false): Promise<Envelope[]> {
+    const now = Date.now();
+    if (!force && now - (this.lastNoticeTake.get(identity) ?? 0) < 900_000) return [];
+    this.lastNoticeTake.set(identity, now);
     try {
       const res = await registryPost(this.env, "/members/notices/take", { id: identity });
       const data = (await res.json().catch(() => ({}))) as { notices?: Envelope[] };
@@ -935,13 +939,10 @@ abstract class BrokerBase implements DurableObject {
     const policy = versionPolicy(this.env);
     this.send(ws, makeEnvelope("broker", "unknown", "presence", { event: "challenge", nonce: session.nonce, aud, scope,
       supportedListenerVersions: policy.supported, minListenerVersion: policy.min, ...challengePayload }));
-    this.scheduleAlarm(session.connectedAt + AUTH_TIMEOUT_MS + 250);
-    setTimeout(() => {
-      const s = this.sessions.get(ws);
-      if (s && !s.authenticated) {
-        try { ws.close(4401, "auth timeout"); } catch { /* noop */ }
-      }
-    }, AUTH_TIMEOUT_MS);
+    // No auth timer/alarm: a pending setTimeout blocks hibernation and
+    // pins the DO awake ~10s per connect. sweepUnauth() on the next
+    // connect closes stale unauthenticated sockets; they cost nothing
+    // while hibernated.
     return session;
   }
 
@@ -1092,6 +1093,8 @@ abstract class BrokerBase implements DurableObject {
 
   /** Schedule the expiry alarm at the earliest pending expiry. */
   protected scheduleAlarm(expiresAt: number): void {
+    // Coalesce far-future expiries onto a 15-min grid (never early).
+    if (expiresAt - Date.now() > 900_000) expiresAt = Math.ceil(expiresAt / 900_000) * 900_000;
     void (async () => {
       try {
         const current = await this.ctx.storage.getAlarm();
@@ -1679,7 +1682,7 @@ export class PairBroker extends BrokerBase {
     }));
     await this.reportActivity(identity.id);
     await this.deliverNotices(ws, identity.id);
-    for (const notice of await this.takeRegistryNotices(identity.id)) this.send(ws, notice);
+    for (const notice of await this.takeRegistryNotices(identity.id, true)) this.send(ws, notice);
     for (const p of this.pending.values()) {
       if (p.recipient === identity.id) {
         this.send(ws, p.envelope);
@@ -2435,7 +2438,7 @@ export class RoomBroker extends BrokerBase {
     }));
     await this.reportActivity(identity.id);
     await this.deliverNotices(ws, identity.id);
-    for (const notice of await this.takeRegistryNotices(identity.id)) this.send(ws, notice);
+    for (const notice of await this.takeRegistryNotices(identity.id, true)) this.send(ws, notice);
     for (const p of this.pending.values()) {
       if (p.unacked.has(identity.id)) this.send(ws, p.envelope);
     }
@@ -3031,9 +3034,13 @@ async function releaseRoomSlot(env: Env, roomId: string): Promise<void> {
   } catch { /* slot leaks until operator cleanup; the room is gone either way */ }
 }
 
+const connAttempts = new WindowCounter();
 async function checkConnectionLimit(request: Request, env: Env): Promise<Response | null> {
-  const res = await registryPost(env, "/connections/check", { ip: clientIp(request) });
-  return res.ok ? null : res;
+  // Isolate-local: a registry call per upgrade wakes that DO every time.
+  const ip = clientIp(request);
+  if (connAttempts.count(ip) >= envInt(env, "CONNECTION_LIMIT_PER_MIN", 120)) return jsonError(429, "rate_limited", "connection attempt limit reached; retry later");
+  connAttempts.record(ip);
+  return null;
 }
 
 /** Per-IP throttle on pair-create / room-create (after the bootstrap check). */

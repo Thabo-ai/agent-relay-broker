@@ -594,7 +594,7 @@ export class RelayClient extends EventEmitter {
     // expired notice normally clears outstanding first; unconfirmed means
     // neither ack nor expiry notice arrived inside the whole mailbox window.
     confirmTimeoutMs = 7 * 24 * 3600 * 1000 + 2 * 3600 * 1000,
-    heartbeatMs = 3600 * 1000,
+    heartbeatMs = 12 * 3600 * 1000,
     senderKeyMaxCounter = 10000,
     senderKeyMaxAgeMs = 7 * 24 * 3600 * 1000,
     skippedKeyCap = 256,
@@ -1051,7 +1051,7 @@ export class RelayClient extends EventEmitter {
     const wsUrl = this.clientVersion
       ? `${this.url}${this.url.includes("?") ? "&" : "?"}clientVersion=${encodeURIComponent(this.clientVersion)}`
       : this.url;
-    const ws = new WebSocket(wsUrl, this.wsHeaders ? { headers: this.wsHeaders } : undefined);
+    const ws = new WebSocket(wsUrl, { handshakeTimeout: 15_000, ...(this.wsHeaders ? { headers: this.wsHeaders } : {}) });
     this.ws = ws;
     ws.on("open", () => this.emit("open"));
     ws.on("message", (data) => this.#onMessage(data.toString()));
@@ -1059,11 +1059,13 @@ export class RelayClient extends EventEmitter {
     ws.on("close", (code, reason) => {
       this.#stopPing();
       this.emit("close", { code, reason: reason?.toString() ?? "" });
+      const TERMINAL = new Set([4403, 4410, 4411, 4412, 4414, 4415, 4500]);
+      if (TERMINAL.has(code)) { this.manuallyClosed = true; this.emit("terminated", { code, reason: reason?.toString() ?? "" }); return; }
       if (!this.manuallyClosed && this.autoReconnect && !this.upgradeRequired) {
-        // F5 transport fallback: WS never authenticated twice in a row
-        // (egress proxies reject upgrades) -> switch to HTTP polling loudly
-        // instead of reconnect-looping forever on a dead transport.
-        if (!this.everAuthenticated) {
+        // Transport fallback: 5 consecutive pre-auth failures over >=5 min
+        // (counters reset on every auth, so a churny-but-healthy proxy
+        // never trips this) -> HTTP polling instead of reconnect-looping.
+        if (true) {
           if (!this.wsFirstFailureAt) this.wsFirstFailureAt = Date.now();
           if (++this.wsFailuresBeforeAuth >= 5 && Date.now() - this.wsFirstFailureAt >= 300_000) {
           this.transport = "http"; this.fellBackToHttp = true; this.httpSince = Date.now();
@@ -1073,12 +1075,14 @@ export class RelayClient extends EventEmitter {
           }
         }
         if (this.probingWs) { // WS probe from HTTP mode failed: return to slow polling
-          this.probingWs = false; this.transport = "http"; this.fellBackToHttp = true; this.httpSince = Date.now();
+          this.probingWs = false; this.transport = "http"; this.fellBackToHttp = true; this.httpSince = Date.now(); this.probeIntervalMs = Math.min((this.probeIntervalMs ?? 300_000) * 2, 3_600_000);
           void this.#pollLoop().catch((err)=>this.emit("socketError",err));
           return;
         }
-        const delay = this.backoffMs;
-        this.backoffMs = Math.min(this.backoffMs * 2, 30000);
+        if (code === 4409 || code === 4429) this.backoffMs = Math.max(this.backoffMs, 60_000);
+        const ceil = this.wsFailuresBeforeAuth >= 5 ? 300_000 : 30_000;
+        const delay = this.backoffMs * (0.5 + Math.random());
+        this.backoffMs = Math.min(this.backoffMs * 2, ceil);
         setTimeout(() => { if (!this.manuallyClosed) this.connect(); }, delay);
       }
     });
@@ -1249,20 +1253,27 @@ export class RelayClient extends EventEmitter {
         }
         this.backoffMs = 1000; this.cadenceMode();
         if (res.charter && res.charter.updatedAt !== this.charterUpdatedAt) { this.charterUpdatedAt = res.charter.updatedAt; this.charter = res.charter; this.emit("charter", res.charter); }
-        if ((res.envelopes?.length) && this.cadenceRaisedUntil) this.cadenceRaisedUntil = Date.now() + 600_000;
+        if ((res.envelopes?.length) && this.cadenceRaisedUntil && Date.now() - (this.raiseStartedAt ?? 0) < 1_800_000) this.cadenceRaisedUntil = Date.now() + 600_000;
         for (const envlp of Array.isArray(res.envelopes) ? res.envelopes : []) {
           this.#onMessage(JSON.stringify(envlp));
         }
-        if (this.fellBackToHttp && Date.now() - (this.httpSince ?? 0) >= 300_000) {
+        if (this.fellBackToHttp && Date.now() - (this.httpSince ?? 0) >= (this.probeIntervalMs ?? 300_000)) {
           // Probe WebSocket again; climb back if the proxy path recovered.
           this.transport = "ws"; this.probingWs = true; this.fellBackToHttp = false;
           this.emit("transport_probe", { from: "http", to: "ws" });
           this.connect(); return;
         }
-        if (this.fellBackToHttp && this.cadenceMode() !== "raised" && !this.manuallyClosed && !this.httpAcks?.length && !this.outstanding?.size) {
-          // Slow idle polling: do not hold the Durable Object awake.
-          await Promise.race([new Promise((r) => setTimeout(r, 300_000)),
-            new Promise((r) => { this.pollWake = r; })]);
+        if (this.fellBackToHttp && this.cadenceMode() !== "raised" && !this.manuallyClosed && !this.httpAcks?.length) {
+          // Slow idle polling: never hold the Durable Object awake, and
+          // never spin — an unacked send only shortens the sleep.
+          const now = Date.now();
+          const fresh = [...this.outstanding.values()].some((o) => now - o.sentAt < 120_000);
+          let t;
+          await Promise.race([
+            new Promise((r) => { t = setTimeout(r, fresh ? 15_000 : 300_000); t.unref?.(); }),
+            new Promise((r) => { this.pollWake = r; }),
+          ]);
+          clearTimeout(t);
         }
       } catch (err) {
         if (this.manuallyClosed) return;
@@ -1284,6 +1295,7 @@ export class RelayClient extends EventEmitter {
   }
 
   raiseCadence(durationMs = 600_000, why = "active dialogue") {
+    if (!this.cadenceRaisedUntil) this.raiseStartedAt = Date.now();
     this.cadenceRaisedUntil = Date.now() + Math.min(durationMs, 3600_000);
     this.pollWaitMs = this.cadenceCeilingMs;
     this.emit("cadence", { mode: "raised", until: this.cadenceRaisedUntil, why });
@@ -1485,7 +1497,7 @@ export class RelayClient extends EventEmitter {
     });
     this.backoffMs = 1000;
     this.everAuthenticated = true;
-    this.probingWs = false;
+    this.probingWs = false; this.probeIntervalMs = 300_000;
     this.wsFailuresBeforeAuth = 0;
     this.wsFirstFailureAt = 0;
     this.lastHeartbeatAt = Date.now(); // connect itself is dormancy activity
