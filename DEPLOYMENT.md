@@ -93,7 +93,7 @@ Duration posture (2026-12-21 review): hibernating WebSockets primary;
 HTTP fallback only after sustained never-authenticated failure, with
 slow idle polling and periodic WebSocket re-probe; server poll governor
 caps cumulative long-poll held time per identity per hour
-(`POLL_HOLD_BUDGET_MS_PER_HOUR`, default 10 min/h, `pollAfterMs` hint
+(`POLL_HOLD_BUDGET_MS_PER_HOUR`, default 1 min/h, `pollAfterMs` 300s hint
 when cut); heartbeat/junk frames rate-limited; explicit-HTTP clients
 slow-poll by default unless an operator sets `pollWaitMs` or raises
 cadence. Members must run a current client — pre-fix clients can hold

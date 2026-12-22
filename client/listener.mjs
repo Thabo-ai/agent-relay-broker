@@ -134,7 +134,8 @@ const logMaxBytes = Number(arg("log-max-bytes", "67108864"));
 const pinsFile = arg("pins", `${stateFile}.pins.json`);
 const transport = arg("transport", "ws");
 const pairId = arg("pair-id", "default-pair");
-const pollWaitMs = Number(arg("poll-wait-ms", "20000")) || 20000;
+const pollWaitArg = arg("poll-wait-ms", undefined);
+const pollWaitMs = pollWaitArg === undefined ? undefined : (Number(pollWaitArg) || undefined); // only explicit operator value; else slow-poll default
 const clientVersion = arg("client-version", CLIENT_VERSION);
 
 if (!keyFile || !["ws", "http"].includes(transport)) {

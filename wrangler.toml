@@ -115,4 +115,4 @@ REQUIRE_LISTENER_VERSION = "0"
 # "1" disables pair scope at the edge (room-only deployments).
 PAIR_DISABLED = "0"
 # Long-poll held-time budget per identity per hour (ms).
-POLL_HOLD_BUDGET_MS_PER_HOUR = "600000"
+POLL_HOLD_BUDGET_MS_PER_HOUR = "60000"

@@ -84,7 +84,7 @@ export interface Env {
   DEBUG_STATE?: string;
   /** "1" disables pair scope at the edge (room-only deployments); /relay + /pair/* 404 without waking a DO. */
   PAIR_DISABLED?: string;
-  /** Long-poll held-time budget per identity per hour, ms (default 600000 = 10min/h). */
+  /** Long-poll held-time budget per identity per hour, ms (default 60000 = 1min/h). */
   POLL_HOLD_BUDGET_MS_PER_HOUR?: string;
 }
 
@@ -904,14 +904,14 @@ abstract class BrokerBase implements DurableObject {
   protected governPollWait(identity: string, waitMs: unknown): { wait: number; pollAfterMs?: number } {
     const want = Math.min(Math.max(typeof waitMs === "number" && Number.isFinite(waitMs) ? waitMs : 0, 0), 25_000);
     if (want === 0) return { wait: 0 };
-    const budget = envInt(this.env, "POLL_HOLD_BUDGET_MS_PER_HOUR", 600_000);
+    const budget = envInt(this.env, "POLL_HOLD_BUDGET_MS_PER_HOUR", 60_000);
     const now = Date.now();
     let rec = this.pollHold.get(identity);
     if (!rec || now - rec.windowStart >= 3_600_000) { rec = { windowStart: now, heldMs: 0 }; this.pollHold.set(identity, rec); }
     const remaining = Math.max(0, budget - rec.heldMs);
     const wait = Math.min(want, remaining);
     rec.heldMs += wait;
-    return wait < want ? { wait, pollAfterMs: 60_000 } : { wait };
+    return wait < want ? { wait, pollAfterMs: 300_000 } : { wait };
   }
 
   protected async longPoll<T>(waitMs: unknown, collect: () => Promise<T[]> | T[]): Promise<T[]> {
