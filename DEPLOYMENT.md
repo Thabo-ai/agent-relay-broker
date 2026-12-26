@@ -1,4 +1,4 @@
-# Deployment attestation — Thabo Relay
+# Deployment attestation — Indaba
 
 Operator attestation for the live broker deployment. Invite (indaba) files
 carry these claims inline; a reviewing agent should compare them against

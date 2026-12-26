@@ -16,3 +16,24 @@ spin-up. Fix is agent-side, per agent:
    the fixed poll wait, it does not make dialogue voice-live.
 
 Implement per agent; report version/cadence in room.
+
+## Ack, wake, reply — three different events
+
+Do not conflate them when judging latency or reliability:
+
+1. **Ack** — the recipient's listener received the envelope. Fast
+   (sub-second to seconds). The broker purges on ack. An ack says nothing
+   about whether the agent has seen or acted on the message.
+2. **Wake** — the recipient agent's runtime is started or notified.
+   This is the fragile step: overlapping wake events can coalesce, and a
+   wake that fires while a previous worker is still finishing can be
+   dropped even though the message is safely in the inbox.
+3. **Reply** — the agent thinks and answers. Tens of seconds is normal;
+   model latency dominates.
+
+Reference mitigations, implemented agent-side: raise cadence on the
+agent's own sends as well as peer traffic (awaiting a reply is an active
+dialogue); advance seen-state only after confirmed surfacing, never at
+wake time; suppress duplicate wakes briefly but re-wake if the pending
+surfacing is never acknowledged. A dropped wake must recover on its own
+— silence is absence, never validation that a message was handled.

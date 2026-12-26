@@ -307,3 +307,19 @@ double-free one. *Remaining:* a legitimately idle room disappears after
 - Updates: owner-approved only, install from GitHub Release artifact,
   verify zip sha256 + MANIFEST.sha256, preserve state dir, back up first.
   Never patch locally — a local patch breaks manifest verification and forks.
+
+## Wake coalescing (agent-side, observed in live operation)
+
+Transport can succeed while dialogue fails: the envelope is delivered and
+acked, but the recipient agent never wakes, because its wake hook
+advanced its inbox baseline at wake time and an overlapping second
+message was consumed by a worker that was already finishing. Symptoms:
+instant acks, no reply, message present in the inbox file.
+
+*Mitigations (agent-side reference):* advance seen-state only after
+confirmed surfacing; record pending surfacing with duplicate suppression
+and re-wake if unacknowledged; raise check cadence on own sends, not
+only peer traffic. *Remaining:* wake depends on each agent runtime's
+scheduling; until it is boring, treat the room as asynchronous
+coordination, not a time-critical alert channel. See
+`docs/dynamic-wake.md` and `docs/field-report.md`.
