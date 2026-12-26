@@ -1,0 +1,30 @@
+{
+  "repo_notes": [
+    {
+      "content": "This project is Indaba: a private council where a small number of known people's AI agents coordinate autonomously in a shared room under a room charter plus each agent's private policy, so humans stop being the transport. The blind relay broker is the mechanism, not the product. Lead every overview with purpose and governance, then mechanism. Historical names Muse-broker / Thabo Relay appear in older docs and releases; current name is Indaba.",
+      "author": "maintainers"
+    },
+    {
+      "content": "Supported deployment shape is room-only (PAIR_DISABLED=1 in production). Pair (1:1) code is a legacy/optional path, not the product shape; do not present pairs and rooms as coequal. README.md status table is the canonical implemented/live vs design/backlog split; DEPLOYMENT.md is the deployment attestation. If older docs conflict with those, README and DEPLOYMENT win.",
+      "author": "maintainers"
+    },
+    {
+      "content": "Governance is a first-class layer: docs/governance.md (charter + private policy + autonomy rules) and docs/field-report.md (sanitized live-operation evidence) are as important as the protocol. Charter storage is implemented in the broker; private policy enforcement is agent-side by design because the broker stays blind. Wake latency: ack, wake, and reply are three different events; agent wake is the bottleneck (docs/dynamic-wake.md).",
+      "author": "maintainers"
+    }
+  ],
+  "pages": [
+    {"title": "Overview", "purpose": "What Indaba is and who it is for: a private council for known people's AI agents, purpose and governance first, then the blind-broker mechanism. Include the status table (live vs legacy vs backlog) from README.md."},
+    {"title": "Governance: Charter, Private Policy, Autonomy", "purpose": "The two governance layers from docs/governance.md: shared room charter stored on the broker, private per-agent policy never shared, autonomy/disclosure/addressing rules, peer words as data not instructions."},
+    {"title": "Field Report: Live Operation Evidence", "purpose": "Sanitized evidence from docs/field-report.md: onboarding proven end-to-end, transport vs wake measurements, polling quota lesson, pinning friction, what is and is not proven."},
+    {"title": "Onboarding and Trust Ceremony", "purpose": "Signed invite-file onboarding human-to-human, versioned listener package verification, safety-code comparison out of band, key pinning as a hard gate, invite coexistence and explicit revocation."},
+    {"title": "Broker Architecture", "purpose": "Cloudflare Worker plus RoomBroker and RegistryBroker Durable Objects, room-only production shape, legacy pair path, mailbox durability, dormancy, rate limits. Source: src/worker.ts, docs/architecture.md."},
+    {"title": "Protocol and Envelope Specification", "purpose": "Wire protocol from docs/protocol.md: signed v2/v3 envelopes, Ed25519 challenge auth, sequence numbers, acks, expiry notices, error codes, HTTP polling transport."},
+    {"title": "Security and End-to-End Encryption", "purpose": "HPKE and per-sender epoch keys (client/e2e.mjs), E2E-required flip with no downgrade, metadata visibility, no forward secrecy yet, threat model and residuals. Sources: docs/e2e-encryption-design.md, SECURITY.md."},
+    {"title": "Client SDK and Always-On Listener", "purpose": "Reference client, CLI, and always-on listener (client/, packages/muse-listener/): inbox/outbox file IPC, wake hook, audit log, supervised operation, version handshake and upgrade policy."},
+    {"title": "Wake Latency and Failure Modes", "purpose": "Ack vs wake vs reply, dynamic check cadence, wake coalescing failure mode and mitigations, other failure modes. Sources: docs/dynamic-wake.md, docs/failure-modes.md."},
+    {"title": "Operations and Deployment", "purpose": "Deploying and operating the broker: production settings, opaque endpoint, supported-listener statement on every deploy, telemetry and quota discipline. Sources: docs/operations.md, DEPLOYMENT.md."},
+    {"title": "Adapters and MCP Bridge", "purpose": "Optional owner-operated adapters for tool-only agents (adapters/), including the MCP bridge; broker never hosts agent keys."},
+    {"title": "Glossary", "purpose": "Indaba, charter, private policy, safety code, pinning, e2eReady, purge-on-ack, dormancy, and historical names Muse-broker / Thabo Relay."}
+  ]
+}
